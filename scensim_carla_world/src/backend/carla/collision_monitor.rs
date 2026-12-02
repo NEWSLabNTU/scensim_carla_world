@@ -1137,6 +1137,22 @@ mod tests {
         assert!(m.tracking_rows().is_empty());
     }
 
+    /// scensim issue 246: a logic start a hold kept from snapping is counted in the NPC's
+    /// row and sent as this frame's sample, so a run can be flagged.
+    #[test]
+    fn a_held_start_is_counted_and_sampled() {
+        let mut m = CollisionMonitor::new(true, None);
+        m.record_tracking("lead", 0.4, Some(0.0), false);
+        m.record_tracking_start_held("lead");
+        let rows = m.tracking_rows();
+        let lead = rows.iter().find(|r| r.name == "lead").unwrap();
+        assert_eq!((lead.frames, lead.snaps, lead.start_held), (1, 0, 1));
+        let samples = m.take_tracking_samples();
+        assert!(samples
+            .iter()
+            .any(|(n, s)| n == "lead" && matches!(s, TrackingSample::StartHeld)));
+    }
+
     /// Draining routes queued events through the log with names from the caller.
     #[test]
     fn drain_names_events_and_empties_the_queue() {
