@@ -591,6 +591,10 @@ mod tests {
         assert!(datagram(11).len() > MAX_DATAGRAM);
     }
 
+    /// Issue 237: what a loaded host adds to a short call (2.82 ms for 141 us at load 35 on 32
+    /// cores); a stopwatch assertion must hold with it added.
+    const LOAD_SLACK: Duration = Duration::from_secs(2);
+
     #[test]
     fn a_follower_joining_after_step_n_is_never_waited_for_on_n_or_before() {
         // 092 K12's first exit runs: a run's follower joined after the previous run's last
@@ -607,7 +611,7 @@ mod tests {
         assert!(!s.gate.holds(10, now) && !s.gate.holds(9, now));
         let start = Instant::now();
         s.before_step(); // waits for frame 10: not this follower's
-        assert!(start.elapsed() < Duration::from_millis(250));
+        assert!(start.elapsed() + LOAD_SLACK < Duration::from_millis(250));
         assert_eq!(s.gate.missed, 0);
         // the next step's frame is its own: it is waited for, and missed when silent
         s.after_step(Some(11));
@@ -619,7 +623,7 @@ mod tests {
         peer.send_to(b"DONE 12", addr).unwrap();
         let start = Instant::now();
         s.before_step();
-        assert!(start.elapsed() < Duration::from_millis(250));
+        assert!(start.elapsed() + LOAD_SLACK < Duration::from_millis(250));
         assert_eq!(s.gate.missed, 1);
     }
 
@@ -733,7 +737,7 @@ mod tests {
         peer.send_to(b"DONE 6 walker 1.5 0.25 2", addr).unwrap();
         let start = Instant::now();
         g.wait_for(6);
-        assert!(start.elapsed() < Duration::from_millis(250));
+        assert!(start.elapsed() + LOAD_SLACK < Duration::from_millis(250));
         assert_eq!(g.commands()["walker"].frame, 6);
         assert_eq!(g.commands()["walker"].command.heading, 0.25);
     }
@@ -783,7 +787,7 @@ mod tests {
         let took = start.elapsed();
         t.join().unwrap();
         assert!(
-            took >= Duration::from_millis(40) && took < Duration::from_millis(400),
+            took >= Duration::from_millis(40) && took + LOAD_SLACK < Duration::from_millis(400),
             "{took:?}"
         );
         assert_eq!(g.missed, 0);
@@ -809,7 +813,7 @@ mod tests {
         let start = Instant::now();
         g.before_step();
         assert!(
-            start.elapsed() < Duration::from_millis(200),
+            start.elapsed() + LOAD_SLACK < Duration::from_millis(200),
             "{:?}",
             start.elapsed()
         );
@@ -843,7 +847,7 @@ mod tests {
         let took = start.elapsed();
         let slow = t.join().unwrap();
         assert!(
-            took >= Duration::from_millis(70) && took < Duration::from_millis(400),
+            took >= Duration::from_millis(70) && took + LOAD_SLACK < Duration::from_millis(400),
             "the tick waited for the slower follower: {took:?}"
         );
         assert_eq!(g.followers().len(), 2);
@@ -859,7 +863,7 @@ mod tests {
         fast.send_to(b"DONE 7", addr).unwrap();
         let start = Instant::now();
         g.wait_for(7);
-        assert!(start.elapsed() < Duration::from_millis(100));
+        assert!(start.elapsed() + LOAD_SLACK < Duration::from_millis(100));
         assert_eq!(g.missed, 1);
     }
 }
