@@ -944,6 +944,9 @@ struct TrackedNpc {
     /// SSv2 has passed its twist (its NPC logic started): its logic start is behind it
     /// (`npc_tracking::logic_start`, scensim issue 246).
     started: bool,
+    /// The share of a start speed its wheels take as they spin up from rest (`wheel_share`;
+    /// 0 for walkers): paid on its logic-start snap (`start_snap_velocity`).
+    wheel_share: f64,
     /// Origin above the bottom of the vehicle's CARLA box, m: a snap puts the box bottom on
     /// the ground (`npc_tracking::snap_attitude`). Unused for walkers (`walker_teleport_z`).
     lift: f32,
@@ -4757,6 +4760,13 @@ impl CarlaBackend {
                     held: false,
                     first: true,
                     started: false,
+                    wheel_share: match actor.clone().into_kinds() {
+                        carla::client::ActorKind::Vehicle(vehicle) => vehicle
+                            .physics_control()
+                            .map(|pc| wheel_share(pc.wheels.len(), f64::from(pc.mass)))
+                            .unwrap_or(0.0),
+                        _ => 0.0,
+                    },
                     lift: {
                         let bb = actor.bounding_box();
                         walker_lift(bb.transform.location.z, bb.extent.z)
@@ -7040,7 +7050,8 @@ impl CarlaBackend {
             body_planar,
             hold,
         );
-        match npc_tracking::logic_start(npc.started, status.is_some(), hold) {
+        let start = npc_tracking::logic_start(npc.started, status.is_some(), hold);
+        match start {
             Some(npc_tracking::Start::Snap) => command = npc_tracking::start_snap(&target, dt),
             Some(npc_tracking::Start::Held) => {
                 tracing::warn!(
@@ -7200,6 +7211,12 @@ impl CarlaBackend {
             control.jump = false;
             walker.apply_control(&control).wrap_err("walker control")?;
         } else {
+            // The logic start's snap from rest pays its wheels' share (scensim issue 246).
+            let (vx, vy) = if snapped && start == Some(npc_tracking::Start::Snap) {
+                start_snap_velocity((vx, vy), npc.wheel_share)
+            } else {
+                (vx, vy)
+            };
             // Gravity and the suspension keep z; only the plane is commanded. A snap sets the
             // whole velocity to the command's: no vertical speed carried into the new pose.
             actor
@@ -7486,6 +7503,12 @@ fn wheel_share(wheels: usize, mass: f64) -> f64 {
     } else {
         w / (mass + w)
     }
+}
+
+/// The velocity a car snapped from rest at its logic start is set to (scensim issue 246): SSv2's
+/// `v` grown by its wheels' share `k`, so it is at `v` once they turn with it.
+fn start_snap_velocity(v: (f64, f64), k: f64) -> (f64, f64) {
+    (v.0 / (1.0 - k), v.1 / (1.0 - k))
 }
 
 /// Why a car at this pitch and roll (deg) may not be released before its start, if it may not.
