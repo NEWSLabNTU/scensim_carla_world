@@ -591,10 +591,6 @@ mod tests {
         assert!(datagram(11).len() > MAX_DATAGRAM);
     }
 
-    /// Issue 237: what a loaded host adds to a short call (2.82 ms for 141 us at load 35 on 32
-    /// cores); a stopwatch assertion must hold with it added.
-    const LOAD_SLACK: Duration = Duration::from_secs(2);
-
     #[test]
     fn a_follower_joining_after_step_n_is_never_waited_for_on_n_or_before() {
         // 092 K12's first exit runs: a run's follower joined after the previous run's last
@@ -609,10 +605,10 @@ mod tests {
         s.gate.drain();
         let now = Instant::now();
         assert!(!s.gate.holds(10, now) && !s.gate.holds(9, now));
-        let start = Instant::now();
-        s.before_step(); // waits for frame 10: not this follower's
-        assert!(start.elapsed() + LOAD_SLACK < Duration::from_millis(250));
-        assert_eq!(s.gate.missed, 0);
+        // frame 10: not this follower's, so not waited for at all (issue 237: the path, not a
+        // stopwatch)
+        s.before_step();
+        assert_eq!((s.gate.waits, s.gate.missed), (0, 0));
         // the next step's frame is its own: it is waited for, and missed when silent
         s.after_step(Some(11));
         assert!(s.gate.holds(11, Instant::now()));
@@ -621,9 +617,8 @@ mod tests {
         // DONE answers it from then on
         s.after_step(Some(12));
         peer.send_to(b"DONE 12", addr).unwrap();
-        let start = Instant::now();
         s.before_step();
-        assert!(start.elapsed() + LOAD_SLACK < Duration::from_millis(250));
+        // ended by the DONE, not the timeout (issue 237)
         assert_eq!(s.gate.missed, 1);
     }
 
@@ -735,9 +730,9 @@ mod tests {
         // DONE carries commands and finishes the frame.
         peer.send_to(b"HELLO", addr).unwrap();
         peer.send_to(b"DONE 6 walker 1.5 0.25 2", addr).unwrap();
-        let start = Instant::now();
         g.wait_for(6);
-        assert!(start.elapsed() + LOAD_SLACK < Duration::from_millis(250));
+        // ended by the DONE, not the timeout (issue 237)
+        assert_eq!(g.missed, 0);
         assert_eq!(g.commands()["walker"].frame, 6);
         assert_eq!(g.commands()["walker"].command.heading, 0.25);
     }
@@ -786,10 +781,9 @@ mod tests {
         g.wait_for(7);
         let took = start.elapsed();
         t.join().unwrap();
-        assert!(
-            took >= Duration::from_millis(40) && took + LOAD_SLACK < Duration::from_millis(400),
-            "{took:?}"
-        );
+        // waited for the DONE; ended by it, not by the 500 ms timeout: the miss count says so,
+        // not a stopwatch (issue 237)
+        assert!(took >= Duration::from_millis(40), "{took:?}");
         assert_eq!(g.missed, 0);
         // Nothing for frame 8: the wait ends at the timeout and is counted.
         g.wait_for(8);
@@ -810,13 +804,8 @@ mod tests {
         g.after_step(Some(10)); // its last tick was frame 10, which the truth stream reports
         peer.send_to(b"DONE 10", addr).unwrap();
         // settling ticks after spawns: frames 11 to 14, neither recorded nor waited for
-        let start = Instant::now();
         g.before_step();
-        assert!(
-            start.elapsed() + LOAD_SLACK < Duration::from_millis(200),
-            "{:?}",
-            start.elapsed()
-        );
+        // ended by the DONE, not the timeout (issue 237)
         assert_eq!(g.gate.missed, 0);
         // a step with 3 substeps ends on 17; the follower has not finished it: one miss, once
         g.after_step(Some(17));
@@ -847,9 +836,11 @@ mod tests {
         let took = start.elapsed();
         let slow = t.join().unwrap();
         assert!(
-            took >= Duration::from_millis(70) && took + LOAD_SLACK < Duration::from_millis(400),
+            took >= Duration::from_millis(70),
             "the tick waited for the slower follower: {took:?}"
         );
+        // ended by its DONE, not the timeout (issue 237)
+        assert_eq!(g.missed, 0);
         assert_eq!(g.followers().len(), 2);
         // Only the slow follower is behind on frame 6: the miss is counted against it.
         fast.send_to(b"DONE 6", addr).unwrap();
@@ -861,9 +852,8 @@ mod tests {
         // One leaves: the other alone decides.
         slow.send_to(b"BYE", addr).unwrap();
         fast.send_to(b"DONE 7", addr).unwrap();
-        let start = Instant::now();
         g.wait_for(7);
-        assert!(start.elapsed() + LOAD_SLACK < Duration::from_millis(100));
+        // ended by the DONE, not the timeout (issue 237)
         assert_eq!(g.missed, 1);
     }
 }

@@ -217,9 +217,6 @@ mod tests {
     }
 
     const SHORT: Duration = Duration::from_millis(100);
-    /// Issue 237: what a loaded host adds to a short call (2.82 ms for 141 us at load 35 on 32
-    /// cores); a stopwatch assertion must hold with it added.
-    const LOAD_SLACK: Duration = Duration::from_secs(2);
 
     #[test]
     fn results_pass_through_on_one_helper_thread() {
@@ -259,10 +256,10 @@ mod tests {
         };
         assert!(waited >= SHORT && started.elapsed() < Duration::from_secs(5));
         assert!(w.is_wedged());
-        // The helper may still hold the world: nothing more runs, and nothing waits.
-        let started = Instant::now();
+        // The helper may still hold the world: nothing more runs, and nothing waits. Wedged is
+        // returned before any wait (a wait ends in Expired): the path, not a stopwatch (issue
+        // 237).
         assert_eq!(w.run(SHORT, || 2), Err(WatchError::Wedged));
-        assert!(started.elapsed() + LOAD_SLACK < SHORT);
         drop(release);
     }
 
