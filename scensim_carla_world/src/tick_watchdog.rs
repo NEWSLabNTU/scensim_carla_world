@@ -245,8 +245,8 @@ mod tests {
     fn a_call_past_the_bound_fails_and_wedges_the_watchdog() {
         let mut w = Watchdog::default();
         let (release, held) = mpsc::channel::<()>();
-        let started = Instant::now();
-        // A tick that never returns on its own (the step-7 hang), released at the end.
+        // A tick that never returns on its own (the step-7 hang), released at the end: `run`
+        // returning at all, with the tick still held, is the path (issue 237).
         let r = w.run(SHORT, move || {
             let _ = held.recv();
             1
@@ -254,7 +254,7 @@ mod tests {
         let Err(WatchError::Expired { waited }) = r else {
             panic!("expected expiry, got {r:?}");
         };
-        assert!(waited >= SHORT && started.elapsed() < Duration::from_secs(5));
+        assert!(waited >= SHORT);
         assert!(w.is_wedged());
         // The helper may still hold the world: nothing more runs, and nothing waits. Wedged is
         // returned before any wait (a wait ends in Expired): the path, not a stopwatch (issue
