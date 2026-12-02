@@ -274,6 +274,30 @@ fn generate_signal_table_arg() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod renamed_env_tests {
+    #[test]
+    fn world_bind_defaults_to_loopback_and_param_beats_env() {
+        assert_eq!(super::bind_host(None, None), "127.0.0.1");
+        assert_eq!(super::bind_host(Some(""), Some("  ")), "127.0.0.1");
+        assert_eq!(super::bind_host(None, Some("0.0.0.0")), "0.0.0.0");
+        assert_eq!(super::bind_host(Some("192.168.71.1"), Some("0.0.0.0")), "192.168.71.1");
+    }
+
+    #[test]
+    fn loopback_is_this_host_only() {
+        assert!(super::is_loopback("127.0.0.1"));
+        assert!(super::is_loopback("localhost"));
+        assert!(super::is_loopback("::1"));
+        assert!(!super::is_loopback("0.0.0.0"));
+        assert!(!super::is_loopback("192.168.71.1"));
+    }
+
+    #[test]
+    fn release_endpoints_follow_the_bind_host_unless_named() {
+        assert_eq!(super::follow_bind("tcp://127.0.0.1:5556", "0.0.0.0"), "tcp://0.0.0.0:5556");
+        assert_eq!(super::follow_bind("tcp://localhost:5557", "192.168.71.1"), "tcp://192.168.71.1:5557");
+        assert_eq!(super::follow_bind("tcp://10.0.0.5:7001", "0.0.0.0"), "tcp://10.0.0.5:7001");
+    }
+
     use super::*;
 
     #[test]
