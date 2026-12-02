@@ -107,6 +107,17 @@ ego, an agent's or the autopilot's) is parked at its spawn (full brake and hand 
 Measured with the conformance check: on Town01 the start frame reads 4.999 and 9.998 m/s,
 4.979 and 9.948 m/s 1 s later with no command.
 
+## Another machine
+
+The world REP binds `127.0.0.1` by default. `world_bind:=<host>` (or `WORLD_BIND`; scensim's
+host setting `world.bind`) binds it to another address, this host's LAN address or `0.0.0.0`,
+so a bridge on another machine can drive this CARLA (`world_endpoint:=tcp://<host>:<port>`
+there). The sensor-release channel follows the bind host unless the config file names its
+endpoints. A non-loopback bind logs a `WARN`: the protocol has no authentication, so use it only
+on a trusted, isolated LAN, never a routed or shared network. A remote client that dies without
+releasing the world holds it until its lease ends (15 s): its process can only be checked on its
+own host.
+
 ## Spectator
 
 `spectator: follow | once | off` and `spectator_height` (m, default 50) in

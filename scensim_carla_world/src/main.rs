@@ -151,8 +151,28 @@ fn main() -> Result<()> {
         return result;
     }
 
+    // The world REP's host (world.bind): 127.0.0.1 unless told otherwise. The protocol has no
+    // authentication, so another address is for a trusted, isolated LAN only (a client on
+    // another host drives this CARLA; README, "Another machine").
+    let bind = bind_host(
+        params.get("world_bind"),
+        std::env::var("WORLD_BIND").ok().as_deref(),
+    );
+    if !is_loopback(&bind) {
+        tracing::warn!(
+            "world.bind {bind}: the world protocol is served beyond this host, without \
+             authentication; use it only on a trusted, isolated network"
+        );
+        // The sensor-release channel goes with it: a sensor bridge on the client's host
+        // must reach it too. Endpoints the config file names are kept as written.
+        config.sensor_release.notify_endpoint =
+            follow_bind(&config.sensor_release.notify_endpoint, &bind);
+        config.sensor_release.ack_endpoint =
+            follow_bind(&config.sensor_release.ack_endpoint, &bind);
+    }
+
     let ctx = zmq::Context::new();
-    let endpoint = format!("tcp://127.0.0.1:{port}");
+    let endpoint = format!("tcp://{bind}:{port}");
     let socket = match world_server::bind(&ctx, &endpoint) {
         Ok(s) => s,
         Err(e) => refuse(&e),
@@ -226,6 +246,36 @@ fn main() -> Result<()> {
     }
 }
 
+/// The world REP's bind host: the `world_bind` parameter, else `WORLD_BIND`, else 127.0.0.1
+/// (an empty value counts as unset).
+fn bind_host(param: Option<&str>, env: Option<&str>) -> String {
+    [param, env]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|v| !v.is_empty())
+        .unwrap_or("127.0.0.1")
+        .to_string()
+}
+
+/// Is `host` this machine only (no other host can connect)?
+fn is_loopback(host: &str) -> bool {
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// A loopback `tcp://` endpoint moved to the bind host; any other endpoint is left as written.
+fn follow_bind(endpoint: &str, bind: &str) -> String {
+    for lo in ["tcp://127.0.0.1:", "tcp://localhost:"] {
+        if let Some(port) = endpoint.strip_prefix(lo) {
+            return format!("tcp://{bind}:{port}");
+        }
+    }
+    endpoint.to_string()
+}
+
 /// The lock that makes this the only world server ticking `host:port`: an exclusive `flock`
 /// on `/tmp/scensim-locks/carla-<host>-<port>.lock`, released by the kernel when the process
 /// ends however it ends. The holder's pid is written in it, for the refusal's message.
@@ -279,7 +329,10 @@ mod renamed_env_tests {
         assert_eq!(super::bind_host(None, None), "127.0.0.1");
         assert_eq!(super::bind_host(Some(""), Some("  ")), "127.0.0.1");
         assert_eq!(super::bind_host(None, Some("0.0.0.0")), "0.0.0.0");
-        assert_eq!(super::bind_host(Some("192.168.71.1"), Some("0.0.0.0")), "192.168.71.1");
+        assert_eq!(
+            super::bind_host(Some("192.168.71.1"), Some("0.0.0.0")),
+            "192.168.71.1"
+        );
     }
 
     #[test]
@@ -293,9 +346,18 @@ mod renamed_env_tests {
 
     #[test]
     fn release_endpoints_follow_the_bind_host_unless_named() {
-        assert_eq!(super::follow_bind("tcp://127.0.0.1:5556", "0.0.0.0"), "tcp://0.0.0.0:5556");
-        assert_eq!(super::follow_bind("tcp://localhost:5557", "192.168.71.1"), "tcp://192.168.71.1:5557");
-        assert_eq!(super::follow_bind("tcp://10.0.0.5:7001", "0.0.0.0"), "tcp://10.0.0.5:7001");
+        assert_eq!(
+            super::follow_bind("tcp://127.0.0.1:5556", "0.0.0.0"),
+            "tcp://0.0.0.0:5556"
+        );
+        assert_eq!(
+            super::follow_bind("tcp://localhost:5557", "192.168.71.1"),
+            "tcp://192.168.71.1:5557"
+        );
+        assert_eq!(
+            super::follow_bind("tcp://10.0.0.5:7001", "0.0.0.0"),
+            "tcp://10.0.0.5:7001"
+        );
     }
 
     use super::*;

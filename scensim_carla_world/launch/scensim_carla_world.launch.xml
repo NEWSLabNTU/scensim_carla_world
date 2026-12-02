@@ -15,7 +15,8 @@
   file's value.
 -->
 <launch>
-  <arg name="port" default="5591" description="the world protocol's REP port on 127.0.0.1"/>
+  <arg name="port" default="5591" description="the world protocol's REP port (on world_bind)"/>
+  <arg name="world_bind" default="" description="the host the world REP (and the sensor-release channel) binds: empty = WORLD_BIND, else 127.0.0.1; another address serves the protocol, which has no authentication, beyond this host: a trusted, isolated LAN only"/>
   <arg name="config_file" default="$(find-pkg-share scensim_carla_world)/config/scensim_carla_world.yaml"
        description="scensim_carla_world.yaml (CARLA, blueprints, map aliases, ticks, Traffic Manager, sensor release)"/>
   <arg name="carla_host" default="" description="CARLA host; empty keeps the config file's"/>
@@ -34,6 +35,7 @@
   <node pkg="scensim_carla_world" exec="scensim_carla_world" name="scensim_carla_world"
         output="screen" respawn="true" respawn_delay="2.0">
     <param name="port" value="$(var port)"/>
+    <param name="world_bind" value="$(var world_bind)"/>
     <param name="config_file" value="$(var config_file)"/>
     <param name="carla_host" value="$(var carla_host)"/>
     <param name="carla_port" value="$(var carla_port)"/>
