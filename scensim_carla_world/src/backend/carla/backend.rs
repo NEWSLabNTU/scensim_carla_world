@@ -941,6 +941,9 @@ struct TrackedNpc {
     /// Not tracked yet: its first command is not force-bounded when SSv2 already moves it
     /// (`npc_tracking::first_frame_change`, roadmap 032 gap D).
     first: bool,
+    /// SSv2 has passed its twist (its NPC logic started): its logic start is behind it
+    /// (`npc_tracking::logic_start`, scensim issue 246).
+    started: bool,
     /// Origin above the bottom of the vehicle's CARLA box, m: a snap puts the box bottom on
     /// the ground (`npc_tracking::snap_attitude`). Unused for walkers (`walker_teleport_z`).
     lift: f32,
@@ -4753,6 +4756,7 @@ impl CarlaBackend {
                     blocked: false,
                     held: false,
                     first: true,
+                    started: false,
                     lift: {
                         let bb = actor.bounding_box();
                         walker_lift(bb.transform.location.z, bb.extent.z)
@@ -7008,10 +7012,13 @@ impl CarlaBackend {
             .touched_within(actor_id, npc_tracking::CONTACT_HOLD_FRAMES);
         let mut hold = in_contact;
         let mut command = npc_tracking::command(&target, &current, dt, gains, npc.steering, !hold);
+        // The first frame with SSv2's twist (scensim issue 246): a snap to SSv2's start-of-step
+        // pose with the twist, under the same holds as any snap.
+        let starting = !npc.started && status.is_some();
         // Nor next to the ego or another physics body, contact seen or not (roadmap 032 N2):
         // a snap -- or the kinematic hand-over a blocked snap becomes -- would put it into
         // that body. Measured only when it would snap: the hold changes nothing else.
-        if !hold && matches!(command, npc_tracking::Command::Snap { .. }) {
+        if !hold && (starting || matches!(command, npc_tracking::Command::Snap { .. })) {
             let clearance = self.clearance_to_bodies(actor_id, &view.snapshot);
             if npc_tracking::held(false, clearance) {
                 hold = true;
@@ -7033,9 +7040,23 @@ impl CarlaBackend {
             body_planar,
             hold,
         );
+        match npc_tracking::logic_start(npc.started, status.is_some(), hold) {
+            Some(npc_tracking::Start::Snap) => command = npc_tracking::start_snap(&target, dt),
+            Some(npc_tracking::Start::Held) => {
+                tracing::warn!(
+                    "Tracking '{name}': its logic start is held (a contact, or a body within \
+                     {} m), so not snapped to SSv2's start: it starts from rest at the force \
+                     bound, behind SSv2's pose (scensim issue 246; counted as start_held)",
+                    npc_tracking::PROXIMITY_HOLD_M
+                );
+                self.collision_monitor.record_tracking_start_held(name);
+            }
+            None => {}
+        }
         if let Some(entry) = self.tracked_npcs.get_mut(&actor_id) {
             entry.blocked = is_blocked;
             entry.held = hold;
+            entry.started |= status.is_some();
         }
         let action = npc_tracking::act(command, is_blocked);
 

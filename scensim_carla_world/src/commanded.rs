@@ -23,6 +23,9 @@ pub struct Body {
     pub jerk: f64,
     /// The gate frame whose command moved it last; 0 before its first command.
     pub cmd_frame: u64,
+    /// Given its start speed right before the start step (scensim issue 246, D1): that step
+    /// leaves it where it spawned, so it is there on the start frame S, at its speed.
+    pub starting: bool,
 }
 
 impl Body {
@@ -37,17 +40,24 @@ impl Body {
             accel: 0.0,
             jerk: 0.0,
             cmd_frame: 0,
+            starting: false,
         }
     }
 
-    /// Start at `v` m/s along its yaw (scensim issue 204), not at rest.
+    /// Start at `v` m/s along its yaw (scensim issue 204), not at rest. Given right before the
+    /// start step, it first moves in the step after (issue 246): on the start frame S it is
+    /// where it spawned, as the batch's model entity and SSv2's own NPCs are.
     pub fn start_at(&mut self, v: f64) {
         self.v = v;
+        self.starting = true;
     }
 
     /// A tick of `dt` seconds with no command yet: it holds its speed along its yaw (at rest,
-    /// it stands where it spawned).
+    /// it stands where it spawned); the start step leaves it where it is (`start_at`).
     pub fn coast(&mut self, dt: f64) {
+        if std::mem::take(&mut self.starting) {
+            return;
+        }
         self.x += self.v * self.yaw.cos() * dt;
         self.y += self.v * self.yaw.sin() * dt;
     }
@@ -60,6 +70,7 @@ impl Body {
 
     /// One tick of `dt` seconds under `command`, which answered gate frame `frame`.
     pub fn step(&mut self, command: &Command, frame: u64, dt: f64) {
+        self.starting = false;
         let v0 = self.v;
         let lim = command.accel_limit * dt;
         self.v = v0 + (command.speed - v0).clamp(-lim, lim);
