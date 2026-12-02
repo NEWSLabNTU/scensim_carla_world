@@ -7050,6 +7050,8 @@ impl CarlaBackend {
             body_planar,
             hold,
         );
+        // SSv2 has stopped it and it is close: it stands (scensim issue 246, the stop deadband).
+        command = npc_tracking::stand_when_stopped(command, &target, &current, dt);
         let start = npc_tracking::logic_start(npc.started, status.is_some(), hold);
         match start {
             Some(npc_tracking::Start::Snap) => command = npc_tracking::start_snap(&target, dt),
