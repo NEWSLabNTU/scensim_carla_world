@@ -274,6 +274,8 @@ pub enum TrackingSample {
     },
     Missed,
     Fallback,
+    /// A hold kept the body from its logic-start snap (scensim issue 246).
+    StartHeld,
 }
 
 pub struct CollisionMonitor {
@@ -471,6 +473,17 @@ impl CollisionMonitor {
             .push((name.to_string(), TrackingSample::Fallback));
     }
 
+    /// A tracked NPC whose logic-start snap a hold kept back (scensim issue 246): it starts
+    /// force-bounded from rest, behind SSv2's pose.
+    pub fn record_tracking_start_held(&mut self, name: &str) {
+        self.tracking
+            .entry(name.to_string())
+            .or_default()
+            .record_start_held();
+        self.samples
+            .push((name.to_string(), TrackingSample::StartHeld));
+    }
+
     /// The tracking records since the last call, in order.
     pub fn take_tracking_samples(&mut self) -> Vec<(String, TrackingSample)> {
         std::mem::take(&mut self.samples)
@@ -491,6 +504,7 @@ impl CollisionMonitor {
                     snaps: s.snaps,
                     missed: s.missed,
                     fallback: s.fallback,
+                    start_held: s.start_held,
                 }
             })
             .collect()
@@ -519,6 +533,10 @@ impl CollisionMonitor {
                     )
                 } else {
                     String::new()
+                } + if row.start_held > 0 {
+                    ", its logic start held (no snap; started from rest behind SSv2)"
+                } else {
+                    ""
                 }
             );
         }

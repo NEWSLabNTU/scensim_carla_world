@@ -755,6 +755,7 @@ impl World for CarlaWorld {
                 }
                 T::Missed => s.missed = true,
                 T::Fallback => s.fallback = true,
+                T::StartHeld => s.start_held = true,
             }
         }
         reply.tracking = by_name.into_values().collect();
