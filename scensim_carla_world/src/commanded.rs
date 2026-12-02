@@ -114,13 +114,18 @@ mod tests {
 
     /// scensim issue 204: a body given a start speed is at it, along its yaw, before any
     /// command: it holds that speed until the model's first command (a body at rest stands).
+    /// Issue 246 (D1): the start speed comes right before the start step, and the body is at
+    /// its spawn pose on the start frame S, at that speed, as the batch's model entity and
+    /// SSv2's own NPCs are: it first moves in the step after, into S + 1.
     #[test]
     fn a_start_speed_holds_until_the_first_command() {
         let mut b = Body::at(10.0, -3.0, 0.0, 0.5);
         b.start_at(6.0);
         assert_eq!(b.v, 6.0);
         assert_eq!(b.velocity(), [6.0 * 0.5f64.cos(), 6.0 * 0.5f64.sin(), 0.0]);
-        b.coast(0.05);
+        b.coast(0.05); // the start step, into S
+        assert_eq!((b.x, b.y, b.v), (10.0, -3.0, 6.0));
+        b.coast(0.05); // into S + 1
         assert!((b.x - (10.0 + 6.0 * 0.5f64.cos() * 0.05)).abs() < 1e-12);
         assert!((b.y - (-3.0 + 6.0 * 0.5f64.sin() * 0.05)).abs() < 1e-12);
         assert_eq!((b.v, b.cmd_frame), (6.0, 0));
