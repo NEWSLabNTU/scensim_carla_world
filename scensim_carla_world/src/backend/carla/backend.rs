@@ -7758,6 +7758,19 @@ mod tests {
         assert_eq!(wheel_share(0, 1845.0), 0.0);
     }
 
+    /// scensim issue 246: a tracked car snapped at its logic start stands with its wheels at
+    /// rest, which take their share as they spin up (platoon_town01's lead read 7.8814 m/s
+    /// after a snap at 8 from rest): its velocity is set so it is at SSv2's once they turn
+    /// with it, as an INITIAL_SPEED start is. Only that snap: a moving body's wheels already
+    /// turn with it.
+    #[test]
+    fn a_logic_start_snap_pays_the_wheels_share() {
+        let k = wheel_share(4, 1845.0);
+        let (vx, vy) = start_snap_velocity((-8.0, 0.0), k);
+        assert!((vx * (1.0 - k) + 8.0).abs() < 1e-9 && vy == 0.0, "{vx}");
+        assert_eq!(start_snap_velocity((3.0, 4.0), 0.0), (3.0, 4.0));
+    }
+
     /// A released car holds on a grade up to the steepest measured (Town03: 6.6 deg, 0.8 mm in
     /// 5 s); beyond the limit the start speed is refused, naming it.
     #[test]
