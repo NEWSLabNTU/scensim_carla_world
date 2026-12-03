@@ -43,10 +43,10 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     container:
-      # scensim's CI image (public); `latest` once scensim's ci-image.yml has run on its main,
-      # until then the image of scensim's branch ci-pr-lane. Not a plain runner: carla-sys's
+      # scensim's CI image (public), as scensim's ci-image.yml publishes it from its main.
+      # Not a plain runner: carla-sys's
       # bindgen failed there on the runner's libclang and compiler headers (run 47023884966)
-      image: ghcr.io/newslabntu/scensim-ci:branch-ci-pr-lane
+      image: ghcr.io/newslabntu/scensim-ci:latest
       options: --init --user 1001
     env:
       SCCACHE_GHA_ENABLED: "true"
@@ -76,9 +76,8 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     container:
-      # scensim's CI image (public); `latest` once scensim's ci-image.yml has run on its main,
-      # until then the image of scensim's branch ci-pr-lane
-      image: ghcr.io/newslabntu/scensim-ci:branch-ci-pr-lane
+      # scensim's CI image (public), as scensim's ci-image.yml publishes it from its main
+      image: ghcr.io/newslabntu/scensim-ci:latest
       options: --init --user 1001
     env:
       SCCACHE_GHA_ENABLED: "true"
