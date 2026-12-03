@@ -4,7 +4,7 @@
 #
 #   pull_request   the PR lane (`pr`), in ghcr.io/newslabntu/scensim-ci (the gate's Rust, so
 #                  clippy's lints are the gate's; clang and libclang that agree, for carla-sys's
-#                  bindgen): rustfmt, clippy and nextest (`just check`, `just test`),
+#                  bindgen): rustfmt, clippy, ruff F and nextest (`just check`, `just test`),
 #                  carla-rust's prebuilt downloaded by carla-sys, compiled through sccache
 #   merge_group    the queue lane (`queue`): `colcon build` (dev-release, as scensim builds it)
 #                  at the deps/ pins (scensim_world_protocol, sim_vehicle_spec), then nextest,
@@ -67,6 +67,15 @@ jobs:
           cargo clippy --all-targets -- -D warnings
           cargo nextest run --no-tests pass
           echo "rustfmt, clippy, nextest: $(( $(date +%s) - start )) s" >> "$GITHUB_STEP_SUMMARY"
+      - name: ruff F
+        run: |
+          set -e
+          # ruff F (pyflakes) over this repository's Python (scripts/), with the ruff scensim's
+          # CI image pins; deps/ is linted in its own repositories, so .gitmodules' paths are
+          # excluded, read here so that a new submodule cannot slip in or out of the list
+          subs=$(git config -f .gitmodules --get-regexp '^submodule\..*\.path$' | awk '{print $2}' | paste -sd, -)
+          test -n "$subs"
+          ruff check --isolated --select F --extend-exclude "$subs" --output-format github .
       - name: sccache
         if: always()
         run: sccache --show-stats | tail -12
