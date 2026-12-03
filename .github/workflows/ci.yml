@@ -72,7 +72,7 @@ jobs:
         run: sccache --show-stats | tail -12
 
   queue:
-    if: true   # TEMPORARY: measured on the draft PR; reverted before review
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     container:
