@@ -2,10 +2,10 @@
 # required check, `CI`, never path-filtered (a check that never reports blocks forever); what it
 # runs depends on the event, as in scensim's ci.yml and sim_vehicle_ecu's.
 #
-#   pull_request   the PR lane (`pr`), a plain Ubuntu 22.04 runner with apt's protoc, libzmq and
-#                  clang and the gate's Rust (1.98.1, so clippy's lints are the gate's): rustfmt,
-#                  clippy and nextest (`just check`, `just test`), carla-rust's prebuilt
-#                  downloaded by carla-sys, the target cached
+#   pull_request   the PR lane (`pr`), in ghcr.io/newslabntu/scensim-ci (the gate's Rust, so
+#                  clippy's lints are the gate's; clang and libclang that agree, for carla-sys's
+#                  bindgen): rustfmt, clippy and nextest (`just check`, `just test`),
+#                  carla-rust's prebuilt downloaded by carla-sys, compiled through sccache
 #   merge_group    the queue lane (`queue`): `colcon build` (dev-release, as scensim builds it)
 #                  at the deps/ pins (scensim_world_protocol, sim_vehicle_spec), then nextest,
 #                  in ghcr.io/newslabntu/scensim-ci
@@ -36,28 +36,28 @@ defaults:
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_VERSION: "1.98.1"
 
 jobs:
   pr:
     if: github.event_name != 'merge_group'
     runs-on: ubuntu-22.04
     timeout-minutes: 60
+    container:
+      # scensim's CI image (public); `latest` once scensim's ci-image.yml has run on its main,
+      # until then the image of scensim's branch ci-pr-lane. Not a plain runner: carla-sys's
+      # bindgen failed there on the runner's libclang and compiler headers (run 47023884966)
+      image: ghcr.io/newslabntu/scensim-ci:branch-ci-pr-lane
+      options: --init --user 1001
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - name: apt
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends protobuf-compiler libzmq3-dev pkg-config clang libclang-dev
-      - name: Rust
-        run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal -c clippy -c rustfmt
-          rustup override set "$RUST_VERSION"
-          cargo --version
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: nextest
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Image
+        run: cat /etc/scensim-ci-versions
       - name: rustfmt, clippy, nextest
         run: |
           set -e
@@ -67,6 +67,9 @@ jobs:
           cargo clippy --all-targets -- -D warnings
           cargo nextest run --no-tests pass
           echo "rustfmt, clippy, nextest: $(( $(date +%s) - start )) s" >> "$GITHUB_STEP_SUMMARY"
+      - name: sccache
+        if: always()
+        run: sccache --show-stats | tail -12
 
   queue:
     if: true   # TEMPORARY: measured on the draft PR; reverted before review
