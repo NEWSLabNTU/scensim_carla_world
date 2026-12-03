@@ -80,10 +80,14 @@ jobs:
       # until then the image of scensim's branch ci-pr-lane
       image: ghcr.io/newslabntu/scensim-ci:branch-ci-pr-lane
       options: --init --user 1001
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - uses: mozilla-actions/sccache-action@v0.0.9
       - name: Image
         run: cat /etc/scensim-ci-versions
       - name: colcon build at the deps/ pins
