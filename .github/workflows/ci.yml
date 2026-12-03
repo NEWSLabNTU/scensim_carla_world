@@ -1,0 +1,116 @@
+# CI (scensim's docs/design/pr-workflow-and-github-issues.md, "Component repositories"): one
+# required check, `CI`, never path-filtered (a check that never reports blocks forever); what it
+# runs depends on the event, as in scensim's ci.yml and sim_vehicle_ecu's.
+#
+#   pull_request   the PR lane (`pr`), a plain Ubuntu 22.04 runner with apt's protoc, libzmq and
+#                  clang and the gate's Rust (1.98.1, so clippy's lints are the gate's): rustfmt,
+#                  clippy and nextest (`just check`, `just test`), carla-rust's prebuilt
+#                  downloaded by carla-sys, the target cached
+#   merge_group    the queue lane (`queue`): `colcon build` (dev-release, as scensim builds it)
+#                  at the deps/ pins (scensim_world_protocol, sim_vehicle_spec), then nextest,
+#                  in ghcr.io/newslabntu/scensim-ci
+#   schedule, workflow_dispatch   both lanes, not required
+#
+# No CARLA server: every test is a unit test (226, none ignored; measured on a lab host with
+# nothing on ports 2000-2002). A test that needs a live CARLA must be marked #[ignore] with
+# its reason and listed here, never dropped silently.
+name: CI
+
+on:
+  pull_request:
+  merge_group:
+  schedule:
+    - cron: "29 19 * * *"   # nightly, 03:29 in Taipei
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_VERSION: "1.98.1"
+
+jobs:
+  pr:
+    if: github.event_name != 'merge_group'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: apt
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends protobuf-compiler libzmq3-dev pkg-config clang libclang-dev
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal -c clippy -c rustfmt
+          rustup override set "$RUST_VERSION"
+          cargo --version
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - name: rustfmt, clippy, nextest
+        run: |
+          set -e
+          unset CARLA_DIR   # carla-sys reads it as a CARLA source tree
+          start=$(date +%s)
+          cargo fmt --all -- --check
+          cargo clippy --all-targets -- -D warnings
+          cargo nextest run --no-tests pass
+          echo "rustfmt, clippy, nextest: $(( $(date +%s) - start )) s" >> "$GITHUB_STEP_SUMMARY"
+
+  queue:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    container:
+      # scensim's CI image (public); `latest` once scensim's ci-image.yml has run on its main,
+      # until then the image of scensim's branch ci-pr-lane
+      image: ghcr.io/newslabntu/scensim-ci:branch-ci-pr-lane
+      options: --init --user 1001
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Image
+        run: cat /etc/scensim-ci-versions
+      - name: colcon build at the deps/ pins
+        run: |
+          set -e
+          unset CARLA_DIR
+          source /opt/ros/humble/setup.bash
+          start=$(date +%s)
+          colcon build --base-paths scensim_carla_world --event-handlers console_cohesion+ \
+            --cargo-args --profile dev-release
+          echo "colcon build: $(( $(date +%s) - start )) s" >> "$GITHUB_STEP_SUMMARY"
+      - name: nextest
+        run: |
+          set -e
+          unset CARLA_DIR
+          start=$(date +%s)
+          cargo nextest run --no-tests pass
+          echo "nextest: $(( $(date +%s) - start )) s" >> "$GITHUB_STEP_SUMMARY"
+
+  # The one required check. A lane skipped for this event passes; a failed or cancelled one
+  # fails it.
+  CI:
+    needs: [pr, queue]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verdict
+        run: |
+          echo "pr ${{ needs.pr.result }}, queue ${{ needs.queue.result }}"
+          for r in "${{ needs.pr.result }}" "${{ needs.queue.result }}"; do
+            case "$r" in success|skipped) ;; *) exit 1;; esac
+          done
