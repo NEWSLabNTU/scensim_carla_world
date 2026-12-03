@@ -17,10 +17,15 @@ build:
 test:
     env -u CARLA_DIR cargo nextest run --no-tests pass
 
-# Format check and clippy
+# Format check, clippy and ruff F (pyflakes over the repository's Python, deps/ excluded)
 check:
+    #!/usr/bin/env bash
+    set -euo pipefail
     cargo fmt --all -- --check
     env -u CARLA_DIR cargo clippy --all-targets -- -D warnings
+    subs=$(git config -f .gitmodules --get-regexp '^submodule\..*\.path$' | awk '{print $2}' | paste -sd, -)
+    test -n "$subs"
+    ruff check --isolated --select F --extend-exclude "$subs" .
 
 # Re-measure the blueprint table from a running CARLA (no scenario active)
 measure-blueprints port="2000":
