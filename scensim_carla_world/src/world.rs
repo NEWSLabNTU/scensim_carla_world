@@ -411,6 +411,9 @@ impl World for CarlaWorld {
             realtime_factor: req.realtime_factor,
             lanelet2_map_path: req.lanelet2_map_path.clone(),
         };
+        // The run's seed wins over the config's (scensim #29); the reply says which seeded it
+        let (seed, seed_source) =
+            backend.set_run_seed(crate::run_seed::requested(req.has_seed, req.seed));
         let result = backend.initialize(&episode);
         let ns = result.map_err(|e| refusal(e, backend))?;
         let episode_id = backend.episode_id();
@@ -443,6 +446,8 @@ impl World for CarlaWorld {
         Ok(wire::LoadWorldReply {
             sim_time_ns: ns,
             episode_id,
+            seed,
+            seed_source: seed_source.to_string(),
         })
     }
 

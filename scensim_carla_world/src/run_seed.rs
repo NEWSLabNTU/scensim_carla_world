@@ -3,6 +3,19 @@
 //! the run's seed when there is one and the config's (`traffic_manager.seed`) otherwise: the
 //! run's wins. The reply says which (`seed_source` "run" or "config").
 
+/// The seed `LoadWorld` carries: `seed` when `has_seed`, else none.
+pub fn requested(has_seed: bool, seed: u64) -> Option<u64> {
+    has_seed.then_some(seed)
+}
+
+/// The Traffic Manager's seed and where it came from: the run's, else the config's.
+pub fn applied(run: Option<u64>, config: u64) -> (u64, &'static str) {
+    match run {
+        Some(seed) => (seed, "run"),
+        None => (config, "config"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
