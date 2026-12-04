@@ -376,6 +376,7 @@ impl World for CarlaWorld {
             C::ReadbackAfterStep,
             // scensim issue 204: a car or a COMMANDED body starts at its scenario's speed
             C::InitialSpeed,
+            // not SURFACE_MAP_APPLIED (scensim #30): CARLA has no named surface maps
         ];
         // COMMANDED bodies (092 K12): their commands arrive at the tick gate, so only with one.
         if !self.config.tick_gate.trim().is_empty() {
@@ -952,7 +953,9 @@ impl World for CarlaWorld {
             .map(|(scale, wetness)| wire::RoadConditionReply {
                 friction_scale_factor: scale,
                 wetness,
-                zones: Default::default(),
+                // no zones on 0.9.16, and no named surface map (scensim #30): `surface_map`
+                // stays unset, as a server without SURFACE_MAP_APPLIED leaves it
+                ..Default::default()
             })
             .map_err(|e| refusal(e, backend))
     }
