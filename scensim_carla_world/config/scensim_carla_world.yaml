@@ -136,7 +136,8 @@ carla_tick_seconds: 0.05
 # unless set here to something else than 8000. The rest:
 # `simulator_autopilot` (docs/design/scenario-authoring.md). scensim runs it in its own process
 # and ticks it with the world, synchronously; `seed` is applied at every Initialize so the
-# simulator-driven traffic repeats run to run.
+# simulator-driven traffic repeats run to run. A run that carries its own world seed (the sample
+# record's, in LoadWorld; scensim #29) wins over `seed`; the log and the LoadWorld reply say which.
 # `serve: true` (or SCENSIM_TM_SERVE=1) also serves it to other clients: it starts with the
 # synchronous world and stays for the bridge's lifetime, so a process that follows scensim's
 # frames can drive vehicles through it as a TM-Client, stepped by scensim's tick.

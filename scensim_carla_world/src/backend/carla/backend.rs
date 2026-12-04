@@ -1197,6 +1197,9 @@ pub struct CarlaBackend {
     /// ticks it inside `world.tick()` when it is synchronous (verified on 0.9.16: a
     /// registered vehicle drives with only world ticks), so scensim stays the only ticker.
     traffic_manager: Option<carla::traffic_manager::TrafficManager>,
+    /// The run's world seed (scensim #29), from the last `LoadWorld`: the Traffic Manager's
+    /// seed when set, `traffic_manager.seed` otherwise.
+    run_seed: Option<u64>,
     /// The loaded town's map and lane graph, for routing simulator-driven vehicles. Built
     /// on first use, dropped when the world changes.
     road_graph: Option<(carla::client::Map, autopilot::RoadGraph)>,
@@ -1431,6 +1434,7 @@ impl CarlaBackend {
             stale_snapshots: 0,
             miss_watch: npc_tracking::MissWatch::default(),
             traffic_manager: None,
+            run_seed: None,
             road_graph: None,
             autopilot: HashMap::new(),
             commanded_lights: HashMap::new(),
@@ -5556,7 +5560,8 @@ impl CarlaBackend {
     fn traffic_manager(&mut self) -> Result<&mut carla::traffic_manager::TrafficManager> {
         if self.traffic_manager.is_none() {
             let port = self.config.traffic_manager.port;
-            let seed = self.config.traffic_manager.seed;
+            let (seed, source) =
+                crate::run_seed::applied(self.run_seed, self.config.traffic_manager.seed);
             let mut tm = self
                 .client
                 .instance_tm(port)
@@ -5568,7 +5573,7 @@ impl CarlaBackend {
             tm.set_random_device_seed(seed)
                 .wrap_err("Traffic Manager seed")?;
             tracing::info!(
-                "Traffic Manager on port {port}: synchronous={}, seed={seed}",
+                "Traffic Manager on port {port}: synchronous={}, seed={seed} (from the {source})",
                 self.sync_mode_enabled
             );
             self.traffic_manager = Some(tm);
@@ -5595,6 +5600,24 @@ impl CarlaBackend {
     /// 034 step 1, [`autopilot::traffic_manager_action`]); the next such spawn starts a new
     /// one. `why` names the occasion for the log. Under the watchdog: `Stop()` joins the TM's
     /// worker through the same unsynchronized handshake as its tick.
+    /// The run's world seed for the episode a `LoadWorld` starts (scensim #29): the Traffic
+    /// Manager's from now on, the run's winning over `traffic_manager.seed`. A served TM, which
+    /// outlives runs, is reseeded at once; one started later takes it at its start. Returns the
+    /// seed and where it came from, for the reply.
+    pub fn set_run_seed(&mut self, run: Option<u64>) -> (u64, &'static str) {
+        self.run_seed = run;
+        let (seed, source) = crate::run_seed::applied(run, self.config.traffic_manager.seed);
+        if let Some(tm) = self.traffic_manager.as_mut() {
+            match tm.set_random_device_seed(seed) {
+                Ok(()) => {
+                    tracing::info!("Traffic Manager reseeded: seed={seed} (from the {source})")
+                }
+                Err(e) => tracing::warn!("Traffic Manager: could not reseed with {seed}: {e:#}"),
+            }
+        }
+        (seed, source)
+    }
+
     fn retire_traffic_manager(&mut self, why: &str) {
         // A served TM (`traffic_manager.serve`) has TM-Clients in other processes: it
         // stays until the bridge shuts down.
