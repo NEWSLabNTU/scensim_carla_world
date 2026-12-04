@@ -27,6 +27,10 @@ permissions:
   contents: read
 
 concurrency:
+  # cancelling a superseded pull_request run is safe here: pull_request fires on its default
+  # types only, so a cancelled run is always for an older head, whose red CI never blocks the
+  # new one. `edited` or `ready_for_review` would start two runs of one head: then never
+  # cancel a pull_request run in progress (scensim #119; its check_pins enforces it)
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
