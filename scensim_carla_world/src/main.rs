@@ -26,6 +26,7 @@ mod backend;
 mod blueprint_boxes;
 mod commanded;
 mod map_props;
+mod run_seed;
 mod sensor_release;
 mod spawn_ladder;
 mod spectator;
