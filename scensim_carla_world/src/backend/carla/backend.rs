@@ -6118,7 +6118,7 @@ impl CarlaBackend {
             Some(_) => {}
         }
         let lead = lead.unwrap_or(0);
-        let outcome = (|| -> eyre::Result<(f64, f32)> {
+        let outcome = (|| -> eyre::Result<(f64, f32, carla::geom::Vector3D)> {
             let actor = self
                 .world
                 .actor(id)
@@ -6135,18 +6135,25 @@ impl CarlaBackend {
                 _ => 0.0,
             };
             let v = start_velocity((speed / (1.0 - k)) as f32, t.rotation.yaw, t.rotation.pitch);
-            actor
-                .set_target_velocity(&v)
-                .wrap_err("set_target_velocity")?;
-            actor
-                .set_target_angular_velocity(&carla::geom::Vector3D {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0,
-                })
-                .wrap_err("set_target_angular_velocity")?;
-            Ok((k, t.rotation.yaw))
-        })();
+            Ok((k, t.rotation.yaw, v))
+        })()
+        .and_then(|(k, yaw, v)| {
+            // One synchronous batch (scensim #77): LibCarla's set_target_velocity and
+            // set_target_angular_velocity are fire-and-forget (AsyncCall), and CARLA applied
+            // them after the start frame's tick now and then, so the start frame read 0 m/s.
+            // apply_batch_sync returns once the server has applied both, before the start step's
+            // tick, as the park release's control (release).
+            let client = std::sync::Arc::get_mut(&mut self.client).ok_or_else(|| {
+                eyre::eyre!("the CARLA client is held by a call that never returned")
+            })?;
+            let replies = client
+                .apply_batch_sync(start_speed_commands(id, v), false)
+                .map_err(|e| eyre::eyre!("set its start velocity: {e}"))?;
+            if let Some(e) = replies.iter().find_map(|r| r.error()) {
+                eyre::bail!("set its start velocity: {e}");
+            }
+            Ok((k, yaw))
+        });
         match outcome {
             Err(e) => failed(format!("SetInitialSpeed for '{name}': {e:#}")),
             Ok((k, yaw)) => {
@@ -7556,6 +7563,25 @@ fn release_lead_enough(steps: u64, step_time: f64) -> bool {
     steps as f64 * step_time >= BRAKE_RELEASE_S - 1e-9
 }
 
+/// The batch that gives a body its start velocity `v` with no spin (scensim issues 204 and #77),
+/// for `apply_batch_sync`: both applied before the call returns, not fire-and-forget.
+fn start_speed_commands(id: u32, v: carla::geom::Vector3D) -> Vec<carla::rpc::Command> {
+    vec![
+        carla::rpc::Command::ApplyTargetVelocity {
+            actor_id: id,
+            velocity: v,
+        },
+        carla::rpc::Command::ApplyTargetAngularVelocity {
+            actor_id: id,
+            angular_velocity: carla::geom::Vector3D {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+        },
+    ]
+}
+
 /// A start speed (scensim issue 204) along an actor's forward vector, in CARLA's frame: `yaw`
 /// and `pitch` in degrees as CARLA's rotation has them (pitch positive nose up).
 fn start_velocity(speed: f32, yaw_deg: f32, pitch_deg: f32) -> carla::geom::Vector3D {
@@ -7811,6 +7837,41 @@ mod tests {
             "set_initial_speed sends no synchronous batch"
         );
         assert!(method_source("release").contains("apply_batch_sync"));
+    }
+
+    /// scensim #77: the start batch is the velocity along the body's heading and a zero spin,
+    /// for the one actor.
+    #[test]
+    fn the_start_batch_is_the_velocity_and_no_spin() {
+        let v = start_velocity(10.217, 90.0, 0.0);
+        let cmds = start_speed_commands(42, v);
+        assert_eq!(cmds.len(), 2);
+        match &cmds[0] {
+            carla::rpc::Command::ApplyTargetVelocity { actor_id, velocity } => {
+                assert_eq!(*actor_id, 42);
+                assert!(
+                    velocity.x.abs() < 1e-5 && (velocity.y - 10.217).abs() < 1e-5,
+                    "({}, {})",
+                    velocity.x,
+                    velocity.y
+                );
+                assert_eq!(velocity.z, 0.0);
+            }
+            _ => panic!("the first command is not ApplyTargetVelocity"),
+        }
+        match &cmds[1] {
+            carla::rpc::Command::ApplyTargetAngularVelocity {
+                actor_id,
+                angular_velocity,
+            } => {
+                assert_eq!(*actor_id, 42);
+                assert_eq!(
+                    (angular_velocity.x, angular_velocity.y, angular_velocity.z),
+                    (0.0, 0.0, 0.0)
+                );
+            }
+            _ => panic!("the second command is not ApplyTargetAngularVelocity"),
+        }
     }
 
     /// scensim issue 204: a car given a start speed is released from its park (the spawn's
