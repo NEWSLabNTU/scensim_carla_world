@@ -7776,6 +7776,43 @@ fn mono_ns() -> i64 {
 mod tests {
     use super::*;
 
+    /// The body of `fn <name>` in this file, up to the next method or function.
+    fn method_source(name: &str) -> &'static str {
+        let src = include_str!("backend.rs");
+        let at = src
+            .find(&format!("fn {name}("))
+            .unwrap_or_else(|| panic!("fn {name} is not in backend.rs"));
+        let rest = &src[at..];
+        let end = rest[1..]
+            .find("\n    pub fn ")
+            .into_iter()
+            .chain(rest[1..].find("\n    fn "))
+            .chain(rest[1..].find("\nfn "))
+            .min()
+            .map_or(rest.len(), |e| e + 1);
+        &rest[..end]
+    }
+
+    /// scensim #77: an ego's start speed sometimes read 0.000 m/s on its start frame (243,
+    /// 2026-12-04) though the server logged it set: LibCarla's set_target_velocity and
+    /// set_target_angular_velocity are fire-and-forget (`AsyncCall`, the future discarded), so
+    /// CARLA can apply them after the start frame's tick. The start path sends them in one
+    /// synchronous batch, as the park release does (`release`, the same lesson).
+    #[test]
+    fn the_start_speed_goes_in_a_synchronous_batch_not_fire_and_forget() {
+        let body = method_source("set_initial_speed");
+        assert!(
+            !body.contains(".set_target_velocity(")
+                && !body.contains(".set_target_angular_velocity("),
+            "set_initial_speed sends a fire-and-forget velocity"
+        );
+        assert!(
+            body.contains("apply_batch_sync"),
+            "set_initial_speed sends no synchronous batch"
+        );
+        assert!(method_source("release").contains("apply_batch_sync"));
+    }
+
     /// scensim issue 204: a car given a start speed is released from its park (the spawn's
     /// full brake and hand brake, PARKED_CONTROL) to coast, or it brakes to rest within 0.5 s
     /// before its driver's first command (measured on CARLA 0.9.16: 10 m/s to 0 in 7 frames).
