@@ -99,7 +99,10 @@ ego, an agent's or the autopilot's) is parked at its spawn (full brake and hand 
 - at the start, it gets the speed along its forward vector, raised by the share its wheels take
   as they spin up from rest (k = n m_w / 2 / (M + n m_w / 2), from its own wheel count and mass,
   with PhysX's 20 kg wheels; 0.0212 for the Model 3), so it reads the speed once they turn;
-  the log names the speed set and k;
+  the log names the speed set and k. The velocity and a zero spin go in one synchronous batch
+  (`apply_batch_sync`), applied before the start step's tick: LibCarla's `set_target_velocity`
+  is fire-and-forget, and CARLA applied it after the tick now and then, so the start frame read
+  0 m/s (scensim #77);
 - PhysX lets the brakes go over about 0.1 s, so a start less than that after the release is
   refused by name, as is one before the car has settled. An ego that waits for its engagement
   has seconds.
