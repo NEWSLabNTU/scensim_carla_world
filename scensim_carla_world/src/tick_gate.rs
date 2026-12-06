@@ -280,6 +280,11 @@ pub struct TickGate {
     /// The frame the last step ended on ([`StepGate::after_step`]): a joining follower's
     /// `joined_after`, and a forgotten entity's floor.
     current: Option<u64>,
+    /// Commands refused because another follower owns their entity, each (entity, frame,
+    /// source) once (scensim #178).
+    pub foreign: u64,
+    /// Times an owned entity passed to another follower (scensim #178).
+    pub owner_changes: u64,
     /// Whether each datagram is logged (`LOG_ENV`, scensim #176).
     log_datagrams: bool,
     /// Datagrams logged so far.
@@ -314,6 +319,8 @@ impl TickGate {
             floors: BTreeMap::new(),
             world_floor: None,
             current: None,
+            foreign: 0,
+            owner_changes: 0,
             log_datagrams,
             logged: 0,
         })
@@ -340,9 +347,9 @@ impl TickGate {
         f.state.apply(msg, now);
     }
 
-    /// Each entity's latest command.
-    pub fn commands(&self) -> &BTreeMap<String, Commanded> {
-        &self.commands
+    /// Each entity's command for the next step.
+    pub fn commands(&mut self) -> BTreeMap<String, Commanded> {
+        self.commands.clone()
     }
 
     /// The body named `entity` was spawned or destroyed: its command goes, and any command
@@ -805,7 +812,7 @@ mod tests {
         peer.send_to(&vec![b'x'; MAX_DATAGRAM + 10], addr).unwrap();
         std::thread::sleep(Duration::from_millis(20));
         g.drain();
-        let c = &g.commands()["walker"];
+        let c = g.commands()["walker"].clone();
         assert_eq!((c.frame, c.command.speed), (5, 1.0));
         assert_eq!(g.malformed, 2);
         // CMD joined nothing: no tick waits for this peer.
@@ -818,6 +825,109 @@ mod tests {
         assert_eq!(g.missed, 0);
         assert_eq!(g.commands()["walker"].frame, 6);
         assert_eq!(g.commands()["walker"].command.heading, 0.25);
+    }
+
+    fn follower() -> (UdpSocket, SocketAddr) {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = sock.local_addr().unwrap();
+        (sock, addr)
+    }
+
+    fn settle(g: &mut TickGate) {
+        std::thread::sleep(Duration::from_millis(20));
+        g.drain();
+    }
+
+    /// scensim #178: an entity's commands are taken only from the follower with the newest
+    /// HELLO among those commanding it, whatever order the datagrams arrive in. A leftover
+    /// that joined by DONE alone, or said HELLO before, is refused and counted as foreign,
+    /// each (entity, frame, source) once.
+    #[test]
+    fn the_newest_hello_owns_an_entity_and_the_others_are_foreign() {
+        let mut g = TickGate::bind_with("127.0.0.1:0", Duration::from_millis(300), false).unwrap();
+        let gate = g.sock.local_addr().unwrap();
+        let (old, _) = follower();
+        let (orphan, _) = follower();
+        let (live, _) = follower();
+        old.send_to(b"HELLO", gate).unwrap();
+        settle(&mut g);
+        live.send_to(b"HELLO", gate).unwrap();
+        settle(&mut g);
+        // frame 5: the run's own model last, then both leftovers after it
+        live.send_to(b"DONE 5 walker 0 -1.5 1.5", gate).unwrap();
+        orphan
+            .send_to(b"DONE 5 walker 1.74 -1.5 1.5", gate)
+            .unwrap();
+        old.send_to(b"DONE 5 walker 2.0 -1.5 1.5", gate).unwrap();
+        settle(&mut g);
+        assert_eq!(g.commands()["walker"].command.speed, 0.0);
+        assert_eq!(g.foreign, 2, "two foreign sources, frame 5");
+        assert_eq!(g.commands()["walker"].command.speed, 0.0);
+        assert_eq!(g.foreign, 2, "asking again counts nothing twice");
+        // frame 6: the leftovers first this time
+        orphan
+            .send_to(b"DONE 6 walker 1.74 -1.5 1.5", gate)
+            .unwrap();
+        old.send_to(b"DONE 6 walker 2.0 -1.5 1.5", gate).unwrap();
+        live.send_to(b"DONE 6 walker 0.5 -1.5 1.5", gate).unwrap();
+        settle(&mut g);
+        let c = g.commands()["walker"].clone();
+        assert_eq!((c.frame, c.command.speed), (6, 0.5));
+        assert_eq!((g.foreign, g.owner_changes), (4, 0));
+    }
+
+    /// scensim #178: one follower alone is never foreign and never changes owner.
+    #[test]
+    fn one_follower_alone_is_never_foreign() {
+        let mut g = TickGate::bind_with("127.0.0.1:0", Duration::from_millis(300), false).unwrap();
+        let gate = g.sock.local_addr().unwrap();
+        let (live, _) = follower();
+        live.send_to(b"HELLO", gate).unwrap();
+        for f in 1..=5 {
+            live.send_to(format!("DONE {f} walker 1 0 1 npc 2 0 1").as_bytes(), gate)
+                .unwrap();
+            settle(&mut g);
+            assert_eq!(g.commands()["npc"].frame, f);
+        }
+        assert_eq!((g.foreign, g.owner_changes), (0, 0));
+    }
+
+    /// scensim #178 (133's caveat): a stale follower that says HELLO again takes its entity
+    /// back. That is logged at WARN with both sources and counted, never silent.
+    #[test]
+    fn a_follower_that_says_hello_again_takes_the_entity_back_counted() {
+        let mut g = TickGate::bind_with("127.0.0.1:0", Duration::from_millis(300), false).unwrap();
+        let gate = g.sock.local_addr().unwrap();
+        let (stale, _) = follower();
+        let (live, _) = follower();
+        stale.send_to(b"HELLO", gate).unwrap();
+        settle(&mut g);
+        live.send_to(b"HELLO", gate).unwrap();
+        stale.send_to(b"DONE 5 walker 1.74 0 1", gate).unwrap();
+        live.send_to(b"DONE 5 walker 0 0 1", gate).unwrap();
+        settle(&mut g);
+        assert_eq!(g.commands()["walker"].command.speed, 0.0);
+        assert_eq!((g.foreign, g.owner_changes), (1, 0));
+        stale.send_to(b"HELLO", gate).unwrap();
+        settle(&mut g);
+        stale.send_to(b"DONE 6 walker 1.74 0 1", gate).unwrap();
+        live.send_to(b"DONE 6 walker 0 0 1", gate).unwrap();
+        settle(&mut g);
+        assert_eq!(
+            g.commands()["walker"].command.speed,
+            1.74,
+            "the newest HELLO owns it"
+        );
+        assert_eq!((g.foreign, g.owner_changes), (2, 1));
+        // a new body: its first owner is not a change
+        g.forget("walker");
+        g.set_current(Some(6));
+        live.send_to(b"HELLO", gate).unwrap();
+        settle(&mut g);
+        live.send_to(b"DONE 7 walker 0 0 1", gate).unwrap();
+        settle(&mut g);
+        assert_eq!(g.commands()["walker"].command.speed, 0.0);
+        assert_eq!(g.owner_changes, 1);
     }
 
     /// scensim #176: the datagram log is off unless `SCENSIM_TICK_GATE_LOG` turns it on, and
