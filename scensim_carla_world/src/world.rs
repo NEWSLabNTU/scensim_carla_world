@@ -783,19 +783,14 @@ impl World for CarlaWorld {
             Vec::new()
         };
         // What the tick gate's commands could not do since the world's load (092 K12, D7).
-        let command_counts =
-            backend
-                .command_counts()
-                .map(
-                    |(unknown_entity, gate_misses, malformed, stale)| wire::CommandCounts {
-                        unknown_entity,
-                        gate_misses,
-                        malformed,
-                        stale,
-                        foreign: 0,
-                        owner_changes: 0,
-                    },
-                );
+        let command_counts = backend.command_counts().map(|t| wire::CommandCounts {
+            unknown_entity: t.unknown_entity,
+            gate_misses: t.gate_misses,
+            malformed: t.malformed,
+            stale: t.stale,
+            foreign: t.foreign,
+            owner_changes: t.owner_changes,
+        });
         // A commanded body's frame of the command that moved it (092 K12, truth schema 3).
         let cmd_frames: std::collections::HashMap<String, u64> = states
             .iter()

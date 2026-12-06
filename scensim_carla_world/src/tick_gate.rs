@@ -39,12 +39,22 @@
 //! bounded waits. The wait runs in scensim's request path before the tick, never inside a tick
 //! or a sensor callback.
 //!
+//! Each entity has one owner (scensim #178): of the followers that sent it commands, the one
+//! whose HELLO came last (one that never said HELLO ranks below any that did). Only the owner's
+//! command moves the body, whatever order the datagrams arrive in; the others are refused,
+//! counted as `foreign` (each entity, frame and source once) and logged at WARN with both
+//! sources. A leftover attachment of an earlier run said its HELLO before the run's own, so it
+//! never commands the run's bodies. An owned entity that passes to another follower (a leftover
+//! that said HELLO again) is counted as an owner change and logged at WARN. Both counts reach
+//! `StepReply.command_counts`, and from there the run's truth.
+//!
 //! For diagnosis (scensim #176), `SCENSIM_TICK_GATE_LOG=1` in the world server's environment logs
 //! every datagram the gate reads: its source address and port, its word and frame, and each
 //! command's entity, speed, heading and acceleration limit with what the gate did with it
-//! (`applied`, `stale`, `older`). Off by default; it changes nothing the gate does.
+//! (`taken`, `stale` or `older`; whose command moves the body is the owner rule's, per step).
+//! Off by default; it changes nothing the gate does.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
@@ -80,6 +90,17 @@ pub struct Command {
     pub heading: f64,
     /// m/s2, greater than 0.
     pub accel_limit: f64,
+}
+
+/// What the gate's commands could not do, as `StepReply.command_counts` reports it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CommandTally {
+    pub unknown_entity: u64,
+    pub gate_misses: u64,
+    pub malformed: u64,
+    pub stale: u64,
+    pub foreign: u64,
+    pub owner_changes: u64,
 }
 
 /// A command and the frame it answered.
@@ -206,6 +227,9 @@ pub struct GateState {
     /// The step frame current when it joined: a frame at or before it was reported before
     /// the follower was there to see it, so the follower is never waited for on it.
     pub joined_after: Option<u64>,
+    /// The order of its last HELLO among every follower's (1, 2, ...), None if it never said
+    /// one (it joined by DONE alone): the newest owns the entities it commands (scensim #178).
+    pub hello_seq: Option<u64>,
 }
 
 impl GateState {
@@ -266,9 +290,17 @@ pub struct TickGate {
     /// frame) once: a datagram of an earlier body or run. Seen, never applied (092 K12).
     pub stale: u64,
     stale_seen: BTreeMap<String, u64>,
-    /// Each entity's latest command (the highest frame it answered; a late datagram never
-    /// replaces a newer command).
-    commands: BTreeMap<String, Commanded>,
+    /// Each entity's latest command per source (the highest frame it answered; a late
+    /// datagram never replaces a newer command from the same source).
+    commands: BTreeMap<String, BTreeMap<SocketAddr, Commanded>>,
+    /// Each entity's owner at the last `commands` (scensim #178).
+    owners: BTreeMap<String, SocketAddr>,
+    /// The foreign commands counted so far: (entity, frame, source).
+    foreign_seen: BTreeSet<(String, u64, SocketAddr)>,
+    /// The (entity, source) pairs whose refusal has been logged.
+    foreign_warned: BTreeSet<(String, SocketAddr)>,
+    /// HELLOs read so far: the next one's `hello_seq`.
+    hellos: u64,
     /// Per entity, the frame at or before which a command is stale: set when the entity's
     /// body is spawned or destroyed ([`TickGate::forget`]), so a command meant for an earlier
     /// body of the name (a previous run's, a late datagram) never moves the new one.
@@ -316,6 +348,10 @@ impl TickGate {
             stale: 0,
             stale_seen: BTreeMap::new(),
             commands: BTreeMap::new(),
+            owners: BTreeMap::new(),
+            foreign_seen: BTreeSet::new(),
+            foreign_warned: BTreeSet::new(),
+            hellos: 0,
             floors: BTreeMap::new(),
             world_floor: None,
             current: None,
@@ -345,17 +381,90 @@ impl TickGate {
             );
         }
         f.state.apply(msg, now);
+        if msg == GateMsg::Hello {
+            self.hellos += 1;
+            f.state.hello_seq = Some(self.hellos);
+        }
     }
 
-    /// Each entity's command for the next step.
+    /// Each entity's command for the next step: its owner's, the follower with the newest
+    /// HELLO among those that sent it a command (scensim #178; one that never said HELLO
+    /// ranks below any that did, and between two such the newer frame, then the lower
+    /// address). The others' commands are refused: counted as `foreign` once per (entity,
+    /// frame, source) and logged at WARN once per (entity, source). An entity that passes to
+    /// another owner is counted in `owner_changes` and logged at WARN with both sources.
+    /// Asking again counts nothing twice.
     pub fn commands(&mut self) -> BTreeMap<String, Commanded> {
-        self.commands.clone()
+        let seq_of = |followers: &BTreeMap<SocketAddr, Follower>, a: &SocketAddr| {
+            followers.get(a).and_then(|f| f.state.hello_seq)
+        };
+        // Who owns each entity, and who else sent it a command (read first, counted after).
+        let mut decided = Vec::with_capacity(self.commands.len());
+        for (entity, by_source) in &self.commands {
+            let Some((&owner, chosen)) = by_source
+                .iter()
+                .max_by_key(|(a, c)| (seq_of(&self.followers, a), c.frame, std::cmp::Reverse(**a)))
+            else {
+                continue;
+            };
+            let others: Vec<(SocketAddr, u64)> = by_source
+                .iter()
+                .filter(|(a, _)| **a != owner)
+                .map(|(a, c)| (*a, c.frame))
+                .collect();
+            decided.push((entity.clone(), owner, chosen.clone(), others));
+        }
+        let name = |followers: &BTreeMap<SocketAddr, Follower>, a: &SocketAddr| {
+            seq_of(followers, a).map_or_else(|| "none".to_string(), |s| s.to_string())
+        };
+        let mut out = BTreeMap::new();
+        for (entity, owner, chosen, others) in decided {
+            match self.owners.get(&entity).copied() {
+                None => tracing::info!(
+                    "tick gate: '{entity}' is commanded by {owner} (HELLO #{}) (scensim #178)",
+                    name(&self.followers, &owner)
+                ),
+                Some(before) if before != owner => {
+                    self.owner_changes += 1;
+                    tracing::warn!(
+                        "tick gate: '{entity}' changes owner from {before} (HELLO #{}) to \
+                         {owner} (HELLO #{}): the newest HELLO commands it ({} change(s) so \
+                         far; scensim #178)",
+                        name(&self.followers, &before),
+                        name(&self.followers, &owner),
+                        self.owner_changes
+                    );
+                }
+                Some(_) => {}
+            }
+            self.owners.insert(entity.clone(), owner);
+            for (source, frame) in others {
+                if self.foreign_seen.insert((entity.clone(), frame, source)) {
+                    self.foreign += 1;
+                }
+                if self.foreign_warned.insert((entity.clone(), source)) {
+                    tracing::warn!(
+                        "tick gate: refused '{entity}' commands from {source} (HELLO #{}): \
+                         owned by {owner} (HELLO #{}), whose HELLO is newer ({} foreign so \
+                         far; scensim #178)",
+                        name(&self.followers, &source),
+                        name(&self.followers, &owner),
+                        self.foreign
+                    );
+                }
+            }
+            out.insert(entity, chosen);
+        }
+        out
     }
 
     /// The body named `entity` was spawned or destroyed: its command goes, and any command
     /// answering a frame at or before now is stale for it.
     pub fn forget(&mut self, entity: &str) {
         self.commands.remove(entity);
+        self.owners.remove(entity);
+        self.foreign_seen.retain(|(e, _, _)| e != entity);
+        self.foreign_warned.retain(|(e, _)| e != entity);
         self.floors
             .insert(entity.to_string(), self.current.unwrap_or(0));
     }
@@ -365,6 +474,9 @@ impl TickGate {
     /// of the run before, read after this).
     pub fn clear(&mut self) {
         self.commands.clear();
+        self.owners.clear();
+        self.foreign_seen.clear();
+        self.foreign_warned.clear();
         self.floors.clear();
         self.stale_seen.clear();
         if let Some(c) = self.current {
@@ -461,22 +573,26 @@ impl TickGate {
                         && self
                             .commands
                             .get(&command.entity)
+                            .and_then(|m| m.get(&from))
                             .is_none_or(|c| c.frame <= d.frame);
                     verdicts.push(if stale {
                         "stale"
                     } else if newer {
-                        "applied"
+                        "taken"
                     } else {
                         "older"
                     });
                     if newer {
-                        self.commands.insert(
-                            command.entity.clone(),
-                            Commanded {
-                                frame: d.frame,
-                                command: command.clone(),
-                            },
-                        );
+                        self.commands
+                            .entry(command.entity.clone())
+                            .or_default()
+                            .insert(
+                                from,
+                                Commanded {
+                                    frame: d.frame,
+                                    command: command.clone(),
+                                },
+                            );
                     }
                 }
             }
