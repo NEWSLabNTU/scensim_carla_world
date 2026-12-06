@@ -61,6 +61,26 @@ use std::time::{Duration, Instant};
 /// The environment variable that turns the datagram log on (`1`, `true`, `yes` or `on`).
 pub const LOG_ENV: &str = "SCENSIM_TICK_GATE_LOG";
 
+/// The WARN for a gate bound beyond this host (scensim #179), or None on loopback. The gate has
+/// no authentication: any host that reaches the address can join it, hold every tick and send
+/// commands.
+pub fn exposure_warning(addr: &str) -> Option<String> {
+    let host = match addr.rsplit_once(':') {
+        Some((h, _)) => h.trim_start_matches('[').trim_end_matches(']'),
+        None => addr,
+    };
+    let loopback = host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    (!loopback).then(|| {
+        format!(
+            "tick gate {addr}: served beyond this host, without authentication; use it only on \
+             a trusted, isolated network"
+        )
+    })
+}
+
 /// Whether `LOG_ENV`'s value turns the datagram log on.
 pub fn log_switch(value: Option<&str>) -> bool {
     value.is_some_and(|v| {
@@ -717,6 +737,24 @@ impl StepGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exposure_warning_only_off_loopback() {
+        // scensim #179: the gate has no authentication; a non-loopback bind is said, as world.bind is
+        for addr in [
+            "127.0.0.1:7410",
+            "localhost:7410",
+            "[::1]:7410",
+            "127.0.0.1:0",
+        ] {
+            assert_eq!(exposure_warning(addr), None, "{addr}");
+        }
+        for addr in ["0.0.0.0:7410", "10.4.0.5:7410", "[::]:7410", "myhost:7410"] {
+            let w = exposure_warning(addr).unwrap_or_else(|| panic!("{addr}: no warning"));
+            assert!(w.starts_with(&format!("tick gate {addr}: ")), "{w}");
+            assert!(w.contains("without authentication"), "{w}");
+        }
+    }
 
     #[test]
     fn messages_parse() {
