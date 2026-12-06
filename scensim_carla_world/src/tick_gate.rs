@@ -52,8 +52,13 @@ use std::time::{Duration, Instant};
 pub const LOG_ENV: &str = "SCENSIM_TICK_GATE_LOG";
 
 /// Whether `LOG_ENV`'s value turns the datagram log on.
-pub fn log_switch(_value: Option<&str>) -> bool {
-    false
+pub fn log_switch(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 /// A follower silent this long has left (its process died without a `BYE`).
@@ -390,22 +395,47 @@ impl TickGate {
     /// The datagram log's line for one datagram from `from`: `verdicts` is what the gate did
     /// with each of its commands, in order; `Err` is why it was refused whole.
     pub fn datagram_line(
-        _from: SocketAddr,
-        _current: Option<u64>,
-        _datagram: &Result<Datagram, String>,
-        _verdicts: &[&str],
+        from: SocketAddr,
+        current: Option<u64>,
+        datagram: &Result<Datagram, String>,
+        verdicts: &[&str],
     ) -> String {
-        String::new()
+        let step = current.map_or_else(|| "none".to_string(), |c| c.to_string());
+        let mut line = format!("tick gate datagram from {from} (step frame {step}): ");
+        match datagram {
+            Err(why) => line.push_str(&format!("refused whole: {why}")),
+            Ok(d) => {
+                line.push_str(&match d.msg {
+                    Some(GateMsg::Hello) => "HELLO".to_string(),
+                    Some(GateMsg::Bye) => "BYE".to_string(),
+                    Some(GateMsg::Done(f)) => format!("DONE {f}"),
+                    None => format!("CMD {}", d.frame),
+                });
+                for (i, c) in d.commands.iter().enumerate() {
+                    line.push_str(&format!(
+                        "; {} speed {} heading {} accel_limit {} {}",
+                        c.entity,
+                        c.speed,
+                        c.heading,
+                        c.accel_limit,
+                        verdicts.get(i).copied().unwrap_or("?")
+                    ));
+                }
+            }
+        }
+        line
     }
 
     /// One datagram: its gate message, then its commands.
     fn take(&mut self, bytes: &[u8], from: SocketAddr) {
-        match Datagram::parse(bytes) {
+        let parsed = Datagram::parse(bytes);
+        let mut verdicts: Vec<&'static str> = Vec::new();
+        match &parsed {
             Ok(d) => {
                 if let Some(m) = d.msg {
                     self.apply(from, m, Instant::now());
                 }
-                for command in d.commands {
+                for command in &d.commands {
                     let stale = self.is_stale(&command.entity, d.frame);
                     if stale && self.stale_seen.get(&command.entity) != Some(&d.frame) {
                         self.stale_seen.insert(command.entity.clone(), d.frame);
@@ -425,12 +455,19 @@ impl TickGate {
                             .commands
                             .get(&command.entity)
                             .is_none_or(|c| c.frame <= d.frame);
+                    verdicts.push(if stale {
+                        "stale"
+                    } else if newer {
+                        "applied"
+                    } else {
+                        "older"
+                    });
                     if newer {
                         self.commands.insert(
                             command.entity.clone(),
                             Commanded {
                                 frame: d.frame,
-                                command,
+                                command: command.clone(),
                             },
                         );
                     }
@@ -445,6 +482,13 @@ impl TickGate {
                     );
                 }
             }
+        }
+        if self.log_datagrams {
+            self.logged += 1;
+            tracing::info!(
+                "{}",
+                Self::datagram_line(from, self.current, &parsed, &verdicts)
+            );
         }
     }
 
