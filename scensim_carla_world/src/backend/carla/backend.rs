@@ -1322,6 +1322,9 @@ impl CarlaBackend {
             (!addr.is_empty())
                 .then(|| match crate::tick_gate::TickGate::bind(&addr, timeout) {
                     Ok(g) => {
+                        if let Some(w) = crate::tick_gate::exposure_warning(&addr) {
+                            tracing::warn!("{w}");
+                        }
                         tracing::info!(
                             "tick gate on {addr}: a follower that joins is waited for \
                              before each step, at most {} ms",

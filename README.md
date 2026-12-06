@@ -121,6 +121,10 @@ on a trusted, isolated LAN, never a routed or shared network. A remote client th
 releasing the world holds it until its lease ends (15 s): its process can only be checked on its
 own host.
 
+The tick gate (UDP, `SCENSIM_TICK_GATE=<host:port>`, off by default) has no authentication
+either: a gate bound beyond loopback logs the same kind of `WARN` (scensim #179). scensim's stack
+binds it on 127.0.0.1 unless its host setting `tick_gate.bind` names another address.
+
 ## Diagnostics
 
 `SCENSIM_TICK_GATE_LOG=1` (or `true`, `yes`, `on`) in the world server's environment is a
