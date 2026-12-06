@@ -792,6 +792,8 @@ impl World for CarlaWorld {
                         gate_misses,
                         malformed,
                         stale,
+                        foreign: 0,
+                        owner_changes: 0,
                     },
                 );
         // A commanded body's frame of the command that moved it (092 K12, truth schema 3).

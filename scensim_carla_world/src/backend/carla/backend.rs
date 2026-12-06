@@ -3958,7 +3958,7 @@ impl CarlaBackend {
             return;
         };
         gate.drain();
-        let commands = gate.commands().clone();
+        let commands = gate.commands();
         // a command for an entity not commanded here: counted once per (entity, frame)
         for (entity, c) in &commands {
             if !self.commanded.values().any(|(n, _)| n == entity)
