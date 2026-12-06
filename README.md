@@ -121,6 +121,22 @@ on a trusted, isolated LAN, never a routed or shared network. A remote client th
 releasing the world holds it until its lease ends (15 s): its process can only be checked on its
 own host.
 
+## Diagnostics
+
+`SCENSIM_TICK_GATE_LOG=1` (or `true`, `yes`, `on`) in the world server's environment is a
+diagnostic switch, off by default. With it on, every datagram the tick gate reads gives one
+`INFO` line with:
+
+- the source address and port;
+- the step frame current when the datagram was read;
+- the datagram's word and frame;
+- for each command: the entity, speed, heading and acceleration limit, and what the gate did
+  with it (`applied`, `stale` or `older`).
+
+A datagram the gate refuses whole says why. The gate takes the same commands with the log on or
+off. It names which follower sends what; it was added when a leftover attachment's commands
+moved a run's walker (scensim #176).
+
 ## Spectator
 
 `spectator: follow | once | off` and `spectator_height` (m, default 50) in
