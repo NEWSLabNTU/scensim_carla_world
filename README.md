@@ -131,11 +131,17 @@ diagnostic switch, off by default. With it on, every datagram the tick gate read
 - the step frame current when the datagram was read;
 - the datagram's word and frame;
 - for each command: the entity, speed, heading and acceleration limit, and what the gate did
-  with it (`applied`, `stale` or `older`).
+  with it (`taken`, `stale` or `older`).
 
 A datagram the gate refuses whole says why. The gate takes the same commands with the log on or
 off. It names which follower sends what; it was added when a leftover attachment's commands
 moved a run's walker (scensim #176).
+
+Without the switch, the gate still says when two followers command one entity (scensim #178).
+The follower whose `HELLO` came last owns the entity. Any other follower's commands for it are
+refused and logged at `WARN` with both sources, and so is an entity passing to another owner.
+Both are counted in the step reply's `command_counts` (`foreign`, `owner_changes`), which
+scensim reads into the run's result.
 
 ## Spectator
 

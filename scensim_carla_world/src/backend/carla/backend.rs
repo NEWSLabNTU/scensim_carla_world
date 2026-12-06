@@ -1130,7 +1130,7 @@ pub struct CarlaBackend {
     unknown_seen: HashMap<String, u64>,
     /// The gate's (unknown, missed, malformed) at the world's last load: the counts the steps
     /// report are since then.
-    command_base: (u64, u64, u64, u64),
+    command_base: crate::tick_gate::CommandTally,
     /// Test-only: every spawn RPC's timeout (`SCENSIM_TEST_SPAWN_TIMEOUT_MS`, 034 step 4), to
     /// force the timed-out spawn that is then adopted. `None` in every product run.
     spawn_timeout_hook: Option<Duration>,
@@ -1406,7 +1406,7 @@ impl CarlaBackend {
             commanded: HashMap::new(),
             unknown_commands: 0,
             unknown_seen: HashMap::new(),
-            command_base: (0, 0, 0, 0),
+            command_base: crate::tick_gate::CommandTally::default(),
             highest_actor_id: None,
             spawn_timeout_hook: {
                 let hook = spawn_timeout_hook_from_env();
@@ -4043,15 +4043,17 @@ impl CarlaBackend {
     /// an entity not COMMANDED here, frames ticked without an acknowledgement, datagrams
     /// dropped, commands dropped as stale (`StepReply.command_counts`, 092 K12); `None`
     /// without a tick gate.
-    pub fn command_counts(&self) -> Option<(u64, u64, u64, u64)> {
+    pub fn command_counts(&self) -> Option<crate::tick_gate::CommandTally> {
         let gate = &self.tick_gate.as_ref()?.gate;
-        let (u, m, d, st) = self.command_base;
-        Some((
-            self.unknown_commands - u,
-            gate.missed - m,
-            gate.malformed - d,
-            gate.stale - st,
-        ))
+        let b = self.command_base;
+        Some(crate::tick_gate::CommandTally {
+            unknown_entity: self.unknown_commands - b.unknown_entity,
+            gate_misses: gate.missed - b.gate_misses,
+            malformed: gate.malformed - b.malformed,
+            stale: gate.stale - b.stale,
+            foreign: gate.foreign - b.foreign,
+            owner_changes: gate.owner_changes - b.owner_changes,
+        })
     }
 
     fn reset_command_counts(&mut self) {
@@ -4061,13 +4063,18 @@ impl CarlaBackend {
             g.gate.clear();
         }
         self.command_base = match self.tick_gate.as_ref() {
-            Some(g) => (
-                self.unknown_commands,
-                g.gate.missed,
-                g.gate.malformed,
-                g.gate.stale,
-            ),
-            None => (self.unknown_commands, 0, 0, 0),
+            Some(g) => crate::tick_gate::CommandTally {
+                unknown_entity: self.unknown_commands,
+                gate_misses: g.gate.missed,
+                malformed: g.gate.malformed,
+                stale: g.gate.stale,
+                foreign: g.gate.foreign,
+                owner_changes: g.gate.owner_changes,
+            },
+            None => crate::tick_gate::CommandTally {
+                unknown_entity: self.unknown_commands,
+                ..crate::tick_gate::CommandTally::default()
+            },
         };
     }
 
