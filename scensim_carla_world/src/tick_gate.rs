@@ -38,10 +38,23 @@
 //! for [`SILENT_LEAVES`] is taken as gone, so a crashed follower costs at most a few
 //! bounded waits. The wait runs in scensim's request path before the tick, never inside a tick
 //! or a sensor callback.
+//!
+//! For diagnosis (scensim #176), `SCENSIM_TICK_GATE_LOG=1` in the world server's environment logs
+//! every datagram the gate reads: its source address and port, its word and frame, and each
+//! command's entity, speed, heading and acceleration limit with what the gate did with it
+//! (`applied`, `stale`, `older`). Off by default; it changes nothing the gate does.
 
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
+
+/// The environment variable that turns the datagram log on (`1`, `true`, `yes` or `on`).
+pub const LOG_ENV: &str = "SCENSIM_TICK_GATE_LOG";
+
+/// Whether `LOG_ENV`'s value turns the datagram log on.
+pub fn log_switch(_value: Option<&str>) -> bool {
+    false
+}
 
 /// A follower silent this long has left (its process died without a `BYE`).
 pub const SILENT_LEAVES: Duration = Duration::from_secs(5);
@@ -262,11 +275,24 @@ pub struct TickGate {
     /// The frame the last step ended on ([`StepGate::after_step`]): a joining follower's
     /// `joined_after`, and a forgotten entity's floor.
     current: Option<u64>,
+    /// Whether each datagram is logged (`LOG_ENV`, scensim #176).
+    log_datagrams: bool,
+    /// Datagrams logged so far.
+    pub logged: u64,
 }
 
 impl TickGate {
     /// Bind the gate's address (`host:port`).
     pub fn bind(addr: &str, timeout: Duration) -> std::io::Result<Self> {
+        Self::bind_with(
+            addr,
+            timeout,
+            log_switch(std::env::var(LOG_ENV).ok().as_deref()),
+        )
+    }
+
+    /// Bind, with the datagram log on or off (`bind` reads it from `LOG_ENV`).
+    pub fn bind_with(addr: &str, timeout: Duration, log_datagrams: bool) -> std::io::Result<Self> {
         let sock = UdpSocket::bind(addr)?;
         sock.set_nonblocking(true)?;
         Ok(Self {
@@ -283,6 +309,8 @@ impl TickGate {
             floors: BTreeMap::new(),
             world_floor: None,
             current: None,
+            log_datagrams,
+            logged: 0,
         })
     }
 
@@ -357,6 +385,17 @@ impl TickGate {
     fn is_stale(&self, entity: &str, frame: u64) -> bool {
         self.world_floor.is_some_and(|w| frame <= w)
             || self.floors.get(entity).is_some_and(|f| frame <= *f)
+    }
+
+    /// The datagram log's line for one datagram from `from`: `verdicts` is what the gate did
+    /// with each of its commands, in order; `Err` is why it was refused whole.
+    pub fn datagram_line(
+        _from: SocketAddr,
+        _current: Option<u64>,
+        _datagram: &Result<Datagram, String>,
+        _verdicts: &[&str],
+    ) -> String {
+        String::new()
     }
 
     /// One datagram: its gate message, then its commands.
@@ -735,6 +774,59 @@ mod tests {
         assert_eq!(g.missed, 0);
         assert_eq!(g.commands()["walker"].frame, 6);
         assert_eq!(g.commands()["walker"].command.heading, 0.25);
+    }
+
+    /// scensim #176: the datagram log is off unless `SCENSIM_TICK_GATE_LOG` turns it on, and
+    /// off it logs nothing.
+    #[test]
+    fn the_datagram_log_is_off_by_default() {
+        for v in [None, Some(""), Some("0"), Some("false"), Some("no")] {
+            assert!(!log_switch(v), "{v:?}");
+        }
+        let mut g = TickGate::bind_with("127.0.0.1:0", Duration::from_millis(300), false).unwrap();
+        let addr = g.sock.local_addr().unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.send_to(b"HELLO", addr).unwrap();
+        peer.send_to(b"DONE 5 walker 0 -1.5 1.5", addr).unwrap();
+        peer.send_to(b"nonsense", addr).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        g.drain();
+        assert_eq!(g.logged, 0);
+        assert_eq!(g.commands()["walker"].frame, 5, "the gate works as before");
+    }
+
+    /// scensim #176: on, every datagram is logged with its source, frame and each command's
+    /// speed and verdict, and the gate does the same as with the log off.
+    #[test]
+    fn the_datagram_log_names_the_source_frame_speed_and_verdict() {
+        for v in ["1", "true", "TRUE", "yes", "on"] {
+            assert!(log_switch(Some(v)), "{v}");
+        }
+        let mut g = TickGate::bind_with("127.0.0.1:0", Duration::from_millis(300), true).unwrap();
+        let addr = g.sock.local_addr().unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.send_to(b"HELLO", addr).unwrap();
+        peer.send_to(b"DONE 5 walker 0 -1.5 1.5", addr).unwrap();
+        peer.send_to(b"DONE 4 walker 1.74 -1.5 1.5", addr).unwrap(); // older than 5: kept out
+        peer.send_to(b"nonsense", addr).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        g.drain();
+        assert_eq!(g.logged, 4);
+        assert_eq!(g.commands()["walker"].command.speed, 0.0);
+        let from = peer.local_addr().unwrap();
+        let d = Datagram::parse(b"DONE 4 walker 1.74 -1.5 1.5");
+        let line = TickGate::datagram_line(from, Some(3), &d, &["older"]);
+        assert!(line.contains(&from.to_string()), "{line}");
+        assert!(line.contains("DONE 4"), "{line}");
+        assert!(line.contains("walker speed 1.74"), "{line}");
+        assert!(line.contains("older"), "{line}");
+        assert!(line.contains("step frame 3"), "{line}");
+        let bad = Datagram::parse(b"nonsense");
+        let line = TickGate::datagram_line(from, None, &bad, &[]);
+        assert!(
+            line.contains("refused") && line.contains("nonsense"),
+            "{line}"
+        );
     }
 
     #[test]
