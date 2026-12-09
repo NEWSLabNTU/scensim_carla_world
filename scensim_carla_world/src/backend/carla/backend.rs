@@ -1668,8 +1668,9 @@ impl CarlaBackend {
         states: &[(String, carla::rpc::TrafficLightState)],
     ) -> std::result::Result<(), BackendError> {
         let mut failures = Vec::new();
-        for (opendrive_id, state) in states {
-            match self.set_signal_state(opendrive_id, state.clone()) {
+        let results = self.set_signal_state(states);
+        for ((opendrive_id, state), result) in states.iter().zip(results) {
+            match result {
                 Ok(()) => {
                     self.commanded_lights
                         .insert(opendrive_id.clone(), state.clone());
@@ -3287,9 +3288,13 @@ impl CarlaBackend {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
+        let green: Vec<_> = ids
+            .iter()
+            .map(|od| (od.clone(), carla::rpc::TrafficLightState::Green))
+            .collect();
         let mut failed = Vec::new();
-        for od in &ids {
-            if let Err(e) = self.set_signal_state(od, carla::rpc::TrafficLightState::Green) {
+        for (od, result) in ids.iter().zip(self.set_signal_state(&green)) {
+            if let Err(e) = result {
                 failed.push(format!("{od}: {e:#}"));
             }
         }
@@ -5597,8 +5602,8 @@ impl CarlaBackend {
                 .iter()
                 .map(|(od, state)| (od.clone(), state.clone()))
                 .collect();
-            for (od, state) in commanded {
-                if let Err(e) = self.set_signal_state(&od, state) {
+            for ((od, _), result) in commanded.iter().zip(self.set_signal_state(&commanded)) {
+                if let Err(e) = result {
                     tracing::warn!("Could not re-apply the commanded state of light {od}: {e:#}");
                 }
             }
@@ -6276,6 +6281,8 @@ impl CarlaBackend {
         let mut applied = 0usize;
         let mut newly_unmapped = Vec::new();
         let mut failures = Vec::new();
+        // every mapped lamp of the frame, then one synchronous batch (scensim #203)
+        let mut batch = Vec::new();
 
         for signal in states {
             // Report the arrow limitation once: CARLA has no arrow states, so a protected
@@ -6300,12 +6307,21 @@ impl CarlaBackend {
                 continue;
             };
 
-            match self.set_signal_state(&opendrive_id, state.clone()) {
+            batch.push((signal.id, opendrive_id, state));
+        }
+        let lamps: Vec<_> = batch
+            .iter()
+            .map(|(_, od, state)| (od.clone(), state.clone()))
+            .collect();
+        for ((signal_id, opendrive_id, state), result) in
+            batch.into_iter().zip(self.set_signal_state(&lamps))
+        {
+            match result {
                 Ok(()) => {
                     applied += 1;
                     self.commanded_lights.insert(opendrive_id, state);
                 }
-                Err(e) => failures.push(format!("signal {} ({opendrive_id}): {e}", signal.id)),
+                Err(e) => failures.push(format!("signal {signal_id} ({opendrive_id}): {e}")),
             }
         }
 
@@ -6368,15 +6384,63 @@ impl CarlaBackend {
         }
     }
 
-    /// Write one signal state to the CARLA light with the given OpenDRIVE sign ID.
+    /// Write lamp states to the CARLA lights with the given OpenDRIVE sign IDs, every one in
+    /// one `apply_batch_sync` of `Command::SetTrafficLightState` (scensim #203): applied on
+    /// CARLA's game thread before the call returns, so before the next tick. LibCarla's
+    /// `TrafficLight::set_state` is fire-and-forget, and CARLA's RPC server could run the
+    /// next `tick_cue` first: that tick's snapshot showed the old colour. One result per
+    /// lamp, in order.
     fn set_signal_state(
         &mut self,
-        opendrive_id: &str,
-        state: carla::rpc::TrafficLightState,
-    ) -> Result<()> {
-        self.traffic_light(opendrive_id)?
-            .set_state(state)
-            .map_err(|e| eyre::eyre!("set state on '{opendrive_id}': {e}"))
+        states: &[(String, carla::rpc::TrafficLightState)],
+    ) -> Vec<Result<()>> {
+        let mut out: Vec<Option<Result<()>>> = states.iter().map(|_| None).collect();
+        let mut commands = Vec::new();
+        let mut sent = Vec::new();
+        for (i, (opendrive_id, state)) in states.iter().enumerate() {
+            match self.traffic_light(opendrive_id) {
+                Ok(light) => {
+                    commands.push(carla::rpc::Command::SetTrafficLightState {
+                        actor_id: light.id(),
+                        state: state.clone(),
+                    });
+                    sent.push(i);
+                }
+                Err(e) => out[i] = Some(Err(e)),
+            }
+        }
+        if !commands.is_empty() {
+            let applied = match std::sync::Arc::get_mut(&mut self.client) {
+                None => Err("the CARLA client is held by a call that never returned".to_string()),
+                Some(client) => client
+                    .apply_batch_sync(commands, false)
+                    .map_err(|e| e.to_string()),
+            };
+            match applied {
+                Err(e) => {
+                    for &i in &sent {
+                        out[i] = Some(Err(eyre::eyre!("set state on '{}': {e}", states[i].0)));
+                    }
+                }
+                Ok(responses) => {
+                    for (&i, r) in sent.iter().zip(&responses) {
+                        out[i] = Some(match r.error() {
+                            Some(e) => Err(eyre::eyre!("set state on '{}': {e}", states[i].0)),
+                            None => Ok(()),
+                        });
+                    }
+                    for &i in sent.iter().skip(responses.len()) {
+                        out[i] = Some(Err(eyre::eyre!(
+                            "set state on '{}': no response in the batch",
+                            states[i].0
+                        )));
+                    }
+                }
+            }
+        }
+        out.into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(eyre::eyre!("not sent"))))
+            .collect()
     }
 
     /// The CARLA light with the given OpenDRIVE sign ID.
@@ -7846,6 +7910,12 @@ mod tests {
         assert!(
             body.contains("apply_batch_sync"),
             "set_signal_state sends no synchronous batch"
+        );
+        let src = include_str!("backend.rs");
+        let code = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+        assert!(
+            !code.contains(".set_state("),
+            "a lamp is written fire-and-forget outside set_signal_state"
         );
     }
 
