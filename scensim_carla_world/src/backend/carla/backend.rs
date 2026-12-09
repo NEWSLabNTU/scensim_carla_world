@@ -7829,6 +7829,26 @@ mod tests {
         &rest[..end]
     }
 
+    /// scensim #203: a lamp set Red read back Green once in 40 conformance runs (set, one
+    /// frame of one CARLA tick, read). LibCarla's TrafficLight::set_state is fire-and-forget
+    /// (`AsyncCall("set_traffic_light_state")`, the future discarded), and CARLA's RPC server
+    /// dispatches each request of a connection on its worker pool (rpclib's server_session
+    /// posts every message to `io_`, no strand), so the set can reach the game thread after
+    /// the next `tick_cue`: that tick's snapshot shows the old colour. Every light write goes
+    /// in one synchronous batch (`Command::SetTrafficLightState`), as #77's start speed does.
+    #[test]
+    fn a_lamp_state_goes_in_a_synchronous_batch_not_fire_and_forget() {
+        let body = method_source("set_signal_state");
+        assert!(
+            !body.contains(".set_state("),
+            "set_signal_state sends a fire-and-forget set_traffic_light_state"
+        );
+        assert!(
+            body.contains("apply_batch_sync"),
+            "set_signal_state sends no synchronous batch"
+        );
+    }
+
     /// scensim #77: an ego's start speed sometimes read 0.000 m/s on its start frame (243,
     /// 2026-12-04) though the server logged it set: LibCarla's set_target_velocity and
     /// set_target_angular_velocity are fire-and-forget (`AsyncCall`, the future discarded), so
