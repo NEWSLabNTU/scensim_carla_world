@@ -57,6 +57,10 @@ use scensim_core::world_server::{self, End, Shell, World};
 const RESTART_EXIT: i32 = 75;
 /// Exit status when this server must not run (its port or CARLA's lock is held).
 const REFUSED_EXIT: i32 = 1;
+/// Exit status of a stop that did not undo all it did to CARLA (`EX_UNAVAILABLE`, issue #330):
+/// CARLA did not answer, or the stop guard ended the undo. Not 0, so the skipped undo shows in
+/// the supervisor's record; not [`RESTART_EXIT`], since a stop is not to be restarted.
+const STOPPED_WITHOUT_UNDO_EXIT: i32 = 69;
 /// How long a refused server waits before it exits: play_launch respawns a node on any exit,
 /// so a refusal must not turn into a loop that floods the log every respawn_delay.
 const REFUSED_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
@@ -240,8 +244,11 @@ fn main() -> Result<()> {
                 signals.clone(),
                 &stop_guard::PROGRESS,
                 |fired| {
-                    tracing::error!("{}", fired.message());
-                    exit_now(0)
+                    tracing::error!(
+                        "{}; exiting with status {STOPPED_WITHOUT_UNDO_EXIT}",
+                        fired.message()
+                    );
+                    exit_now(STOPPED_WITHOUT_UNDO_EXIT)
                 },
             );
             shell.world.shutdown();
@@ -250,9 +257,12 @@ fn main() -> Result<()> {
             // CARLA did not answer (or a call never returned): nothing more to it, not even
             // from LibCarla's destructors on the way out.
             if let Some(reason) = shell.world.backend_mut().and_then(|b| b.server_lost()) {
-                tracing::info!("Stopped without CARLA ({reason}); exiting at once");
+                tracing::warn!(
+                    "Stopped without the undo ({reason}); exiting at once with status \
+                     {STOPPED_WITHOUT_UNDO_EXIT}"
+                );
                 drop(ctx);
-                exit_now(0);
+                exit_now(STOPPED_WITHOUT_UNDO_EXIT);
             }
             Ok(())
         }

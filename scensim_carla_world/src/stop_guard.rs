@@ -6,8 +6,9 @@
 //! wait for good; the signal handler only sets the shutdown flag, which nothing reads once
 //! the undo has begun. So a world server could outlive `scensim stack --stop` holding its
 //! CARLA's lock until SIGKILL. The guard is a thread armed when the undo begins: it logs the
-//! step the undo is in and the steps it skips, then ends the process with `_exit`, as the
-//! hung-tick path does (no C++ destructors, no RPC on a dead connection).
+//! step the undo is in and the steps it skips, then ends the process with `_exit` (status 69,
+//! `STOPPED_WITHOUT_UNDO_EXIT`), as the hung-tick path does (no C++ destructors, no RPC on a
+//! dead connection).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
