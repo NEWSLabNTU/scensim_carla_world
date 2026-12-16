@@ -12,7 +12,10 @@
 //! `Hello` says not ready, and it keeps trying. A CARLA call that never returns, or a CARLA
 //! that went away (the idle check), ends it with exit 75 for its supervisor to restart, with
 //! no further word to CARLA (roadmap 034; CLAUDE.md "A CARLA client must not outlive its
-//! server"). It ends with its parent, too (`PR_SET_PDEATHSIG`).
+//! server"). It ends with its parent, too (`PR_SET_PDEATHSIG`). A stop undoes what it did to
+//! CARLA only when CARLA answers a version probe, and the process ends within
+//! `stop_guard::UNDO_DEADLINE` (10 s), or at once on a second signal, whatever the undo is
+//! doing (issue #330).
 //!
 //! The map's traffic light table (what acb_bridge publishes signals from) is written at an
 //! Initialize that finds it missing or stale: into `<state_dir>/<map>/` with `state_dir`
@@ -30,6 +33,7 @@ mod run_seed;
 mod sensor_release;
 mod spawn_ladder;
 mod spectator;
+mod stop_guard;
 mod tick_gate;
 mod tick_watchdog;
 mod world;
@@ -43,7 +47,7 @@ pub(crate) use scensim_core::{
 use std::io::Write;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use color_eyre::eyre::{self, Result};
@@ -53,6 +57,10 @@ use scensim_core::world_server::{self, End, Shell, World};
 const RESTART_EXIT: i32 = 75;
 /// Exit status when this server must not run (its port or CARLA's lock is held).
 const REFUSED_EXIT: i32 = 1;
+/// Exit status of a stop that did not undo all it did to CARLA (`EX_UNAVAILABLE`, issue #330):
+/// CARLA did not answer, or the stop guard ended the undo. Not 0, so the skipped undo shows in
+/// the supervisor's record; not [`RESTART_EXIT`], since a stop is not to be restarted.
+const STOPPED_WITHOUT_UNDO_EXIT: i32 = 69;
 /// How long a refused server waits before it exits: play_launch respawns a node on any exit,
 /// so a refusal must not turn into a loop that floods the log every respawn_delay.
 const REFUSED_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
@@ -118,10 +126,15 @@ fn main() -> Result<()> {
     };
 
     let shutdown = Arc::new(AtomicBool::new(false));
+    // Every signal is counted: one received during the undo ends the process at once
+    // (the stop guard, issue #330).
+    let signals = Arc::new(AtomicUsize::new(0));
     {
         let shutdown = shutdown.clone();
+        let signals = signals.clone();
         ctrlc::set_handler(move || {
             tracing::info!("signal received, stopping");
+            signals.fetch_add(1, Ordering::SeqCst);
             shutdown.store(true, Ordering::SeqCst);
         })?;
     }
@@ -224,8 +237,33 @@ fn main() -> Result<()> {
     match end {
         End::Stopped => {
             tracing::info!("Stopping: undoing what this server did to CARLA");
+            // The undo talks to CARLA, which may be gone or stuck: this process ends within
+            // the deadline, or at the next signal, whatever the undo is doing (issue #330).
+            stop_guard::arm(
+                stop_guard::UNDO_DEADLINE,
+                signals.clone(),
+                &stop_guard::PROGRESS,
+                |fired| {
+                    tracing::error!(
+                        "{}; exiting with status {STOPPED_WITHOUT_UNDO_EXIT}",
+                        fired.message()
+                    );
+                    exit_now(STOPPED_WITHOUT_UNDO_EXIT)
+                },
+            );
             shell.world.shutdown();
+            stop_guard::PROGRESS.enter("process exit");
             drop(socket);
+            // CARLA did not answer (or a call never returned): nothing more to it, not even
+            // from LibCarla's destructors on the way out.
+            if let Some(reason) = shell.world.backend_mut().and_then(|b| b.server_lost()) {
+                tracing::warn!(
+                    "Stopped without the undo ({reason}); exiting at once with status \
+                     {STOPPED_WITHOUT_UNDO_EXIT}"
+                );
+                drop(ctx);
+                exit_now(STOPPED_WITHOUT_UNDO_EXIT);
+            }
             Ok(())
         }
         End::Fatal(reason) | End::Lost(reason) => {
@@ -237,14 +275,19 @@ fn main() -> Result<()> {
             drop(socket);
             drop(ctx);
             tracing::error!("Exiting with status {RESTART_EXIT}: {reason}");
-            let _ = std::io::stdout().flush();
-            let _ = std::io::stderr().flush();
-            // SAFETY: ends the process at once; nothing after it runs. `_exit` skips the C++
-            // destructors, which could wait on the Traffic Manager mutex a hung thread holds
-            // or make RPCs on a dead connection (034).
-            unsafe { libc::_exit(RESTART_EXIT) };
+            exit_now(RESTART_EXIT)
         }
     }
+}
+
+/// End the process at once with `code`, after flushing stdout and stderr.
+fn exit_now(code: i32) -> ! {
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // SAFETY: ends the process at once; nothing after it runs. `_exit` skips the C++
+    // destructors, which could wait on the Traffic Manager mutex a hung thread holds or make
+    // RPCs on a dead connection (034, #330).
+    unsafe { libc::_exit(code) }
 }
 
 /// The world REP's bind host: the `world_bind` parameter, else `WORLD_BIND`, else 127.0.0.1
