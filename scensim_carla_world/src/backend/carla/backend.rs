@@ -2709,18 +2709,43 @@ impl CarlaBackend {
     /// lights it froze, and hand synchronous mode back.
     ///
     /// Safe to call more than once, and safe when CARLA has already gone away.
+    ///
+    /// It first asks CARLA for its version under the idle probe's short time-out (issue
+    /// #330): a CARLA that is gone, or a client wedged by a call that never returned, gets no
+    /// undo at all, since each call would wait out the client time-out or for good. The
+    /// steps are named in [`stop_guard::PROGRESS`], so the stop guard can say where an undo
+    /// that passed its deadline was.
     pub fn shutdown(&mut self) {
+        use crate::stop_guard::{PROGRESS, STEPS};
+        PROGRESS.enter("probe CARLA");
+        if let Some(why) = self.stop_without_undo() {
+            tracing::warn!(
+                "Stopping without the undo: {why}; skipped: {}. CARLA keeps what they would \
+                 have undone; the next server's orphan reaper destroys the actors",
+                STEPS[1..STEPS.len() - 1].join(", ")
+            );
+            self.carla_unreachable = true;
+            self.abandon_after_hang();
+            return;
+        }
         if self.gap_trace.recording() {
             self.trace_emit_staged(None);
         }
+        PROGRESS.enter("destroy actors");
         self.destroy_all_spawned();
+        PROGRESS.enter("weather");
         self.reset_environment();
+        PROGRESS.enter("gap trace");
         self.gap_trace.shutdown(Duration::from_secs(5));
+        PROGRESS.enter("agent link");
         if let Some(mut link) = self.agent_link.take() {
             link.shutdown();
         }
+        PROGRESS.enter("traffic lights");
         self.restore_traffic_lights();
+        PROGRESS.enter("async mode");
         self.restore_async_mode();
+        PROGRESS.enter("Traffic Manager");
         self.shut_down_traffic_manager("bridge shutdown");
         if let Some(g) = self.tick_gate.as_ref().map(|g| &g.gate) {
             tracing::info!(
@@ -2734,6 +2759,34 @@ impl CarlaBackend {
                     "tick gate: follower {addr}: {} tick(s) went ahead of it",
                     f.missed
                 );
+            }
+        }
+    }
+
+    /// Why the stop must not undo anything on CARLA, if it must not: a call that never
+    /// returned, a connection the idle check found dead, or no answer to the version RPC
+    /// within the idle probe's time-out (issue #330).
+    fn stop_without_undo(&mut self) -> Option<String> {
+        if let Some(reason) = &self.wedged {
+            return Some(format!("a CARLA call never returned ({reason})"));
+        }
+        if let Some(reason) = &self.server_lost {
+            return Some(reason.clone());
+        }
+        self.set_client_timeout(budgets::IDLE_PROBE_TIMEOUT);
+        let probe = self.client.server_version();
+        self.set_client_timeout(budgets::CLIENT_RPC_TIMEOUT);
+        match probe {
+            Ok(_) => None,
+            Err(e) => {
+                let reason = format!(
+                    "CARLA at {}:{} did not answer the version RPC within {} s ({e})",
+                    self.carla_host,
+                    self.carla_port,
+                    budgets::IDLE_PROBE_TIMEOUT.as_secs_f64()
+                );
+                self.server_lost = Some(reason.clone());
+                Some(reason)
             }
         }
     }
