@@ -7,6 +7,7 @@
 
 mod backend;
 pub mod collision_monitor;
+pub mod doors;
 pub mod resolved_signals;
 pub mod road_condition;
 mod rotation_audit;

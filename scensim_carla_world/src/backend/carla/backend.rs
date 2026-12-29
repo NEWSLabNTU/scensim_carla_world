@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::traffic_light_mapper::{carla_state_for_signal, signal_uses_arrows, SignalMap};
-use super::{town_names, version};
+use super::{doors, town_names, version};
 use crate::agent_link::{self, AgentLink};
 use crate::autopilot;
 use crate::blueprint_boxes::{self, BoxTable, Dimensions, SizeClass};
@@ -6136,6 +6136,57 @@ impl CarlaBackend {
             }
         }
         self.released.insert(id, self.steps_run);
+        Ok(None)
+    }
+
+    /// `SET_DOOR` (scensim #387): open or close one door of a car, or all of them. A blueprint
+    /// CARLA has no doors for ([`doors::has_doors`]) answers `Ok(Some(why))` and is left alone,
+    /// since CARLA's `open_door` on it does nothing and says nothing. The door moves from the
+    /// next tick; an open door is a collision body, its bounding box unchanged.
+    pub fn set_door(
+        &mut self,
+        name: &str,
+        door: crate::proto::scensim_world::Door,
+        open: bool,
+    ) -> Result<Option<String>, BackendError> {
+        let label = door.as_str_name();
+        let Some(carla_door) = doors::carla_door(door) else {
+            return failed(format!("SetDoor for '{name}': no door named"));
+        };
+        let Some(entity) = self.entities.get(name) else {
+            return failed(format!("SetDoor: entity '{name}' not found"));
+        };
+        let id = entity.carla_actor_id;
+        let actor = match self.world.actor(id) {
+            Ok(Some(actor)) => actor,
+            Ok(None) => return failed(format!("SetDoor for '{name}': actor {id} is gone")),
+            Err(e) => return failed(format!("SetDoor for '{name}': find actor {id}: {e}")),
+        };
+        let type_id = actor.type_id();
+        if !doors::has_doors(&type_id) {
+            return Ok(Some(format!(
+                "'{name}' is a {type_id}, which has no doors CARLA {} opens",
+                version::BUILT_FOR
+            )));
+        }
+        let carla::client::ActorKind::Vehicle(vehicle) = actor.into_kinds() else {
+            return failed(format!("SetDoor for '{name}': {type_id} is not a vehicle"));
+        };
+        let done = if open {
+            vehicle.open_door(carla_door)
+        } else {
+            vehicle.close_door(carla_door)
+        };
+        done.map_err(|e| {
+            BackendError::Failed(format!(
+                "SetDoor for '{name}': {} {label}: {e}",
+                if open { "open_door" } else { "close_door" }
+            ))
+        })?;
+        tracing::info!(
+            "'{name}' ({type_id}): {label} {} (scensim #387)",
+            if open { "opens" } else { "closes" }
+        );
         Ok(None)
     }
 
