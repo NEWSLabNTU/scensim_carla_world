@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use super::actuation::{self, Actuation};
 use super::traffic_light_mapper::{carla_state_for_signal, signal_uses_arrows, SignalMap};
 use super::{doors, town_names, version};
 use crate::agent_link::{self, AgentLink};
@@ -1031,6 +1032,8 @@ pub struct CarlaBackend {
     /// Shared with the watchdog's helper thread for the map load; `set_timeout` needs it
     /// unshared ([`CarlaBackend::set_client_timeout`]).
     client: std::sync::Arc<Client>,
+    /// The NPC actuation batches' wall time (issue 127), logged per window.
+    actuation_stats: actuation::Stats,
     /// The deadline of the request in progress (`Initialize`, a spawn), which caps every
     /// watched call's bound ([`CarlaBackend::bound`]); `None` between them and for frames.
     request_deadline: Option<Deadline>,
@@ -1360,6 +1363,7 @@ impl CarlaBackend {
             map_aliases: config.map_alias.clone(),
             config,
             client: std::sync::Arc::new(client),
+            actuation_stats: actuation::Stats::default(),
             request_deadline: None,
             carla_host,
             carla_port,
@@ -5426,6 +5430,10 @@ impl CarlaBackend {
         // Tracked NPCs looked up in that snapshot this frame, and those it did not have.
         let mut tracked_looked_up = 0_usize;
         let mut tracked_missing: Vec<String> = Vec::new();
+        // Every NPC's actuation of this request, sent in one synchronous batch before the
+        // answer (issue 127): LibCarla's per-actor calls are asynchronous and could land after
+        // the step's tick.
+        let mut actuation = Actuation::default();
 
         for entity_status in &req.entities {
             let name = &entity_status.name;
@@ -5502,6 +5510,7 @@ impl CarlaBackend {
                                 .filter(|_| req.npc_logic_started),
                             origin_offset,
                             &mut tracked_view,
+                            &mut actuation,
                         ) {
                             Ok(found) => {
                                 tracked_looked_up += 1;
@@ -5541,18 +5550,11 @@ impl CarlaBackend {
                     // roadmap 014 gap 5.
                     if carla_unreachable {
                         teleport_failures.push(format!("{name}: skipped, CARLA unreachable"));
-                    } else if let Err(e) = {
-                        let started = std::time::Instant::now();
-                        self.set_actor_transform(actor_id, &transform)
-                            .inspect_err(|_| {
-                                carla_unreachable = started.elapsed() > SLOW_FAILURE;
-                            })
-                    } {
-                        // A failed teleport used to warn and still report success, so SSv2
-                        // went on believing the NPC had moved -- the same silent divergence
-                        // phase 006 exists to remove.
-                        tracing::warn!("set_transform for '{name}': {e}");
-                        teleport_failures.push(format!("{name}: {e}"));
+                    } else {
+                        // A failed teleport fails the frame for SSv2 (the batch's failures
+                        // below): it used to warn and still report success, so SSv2 went on
+                        // believing the NPC had moved (phase 006).
+                        actuation.extend(name, actuation::pose(actor_id, transform));
                     }
                 }
 
@@ -5563,6 +5565,33 @@ impl CarlaBackend {
                     action_status: entity_status.action_status.clone(),
                     pose: entity_status.pose,
                 });
+            }
+        }
+
+        if !actuation.is_empty() {
+            if carla_unreachable {
+                for name in actuation::dedup(actuation.owners()) {
+                    teleport_failures.push(format!("{name}: skipped, CARLA unreachable"));
+                }
+            } else {
+                let (commands, owners) = actuation.take();
+                let started = Instant::now();
+                let result = match std::sync::Arc::get_mut(&mut self.client) {
+                    Some(client) => client
+                        .apply_batch_sync(commands, false)
+                        .map(|rs| rs.iter().map(|r| r.error().map(str::to_string)).collect())
+                        .map_err(|e| e.to_string()),
+                    None => Err("the CARLA client is held by a call that never returned".into()),
+                };
+                let took = started.elapsed();
+                if result.is_err() && took > SLOW_FAILURE {
+                    carla_unreachable = true;
+                }
+                self.actuation_stats.record(owners.len(), took);
+                for (name, e) in actuation::failures(&owners, result) {
+                    tracing::warn!("Actuating '{name}': {e}");
+                    teleport_failures.push(format!("{name}: {e}"));
+                }
             }
         }
 
@@ -7144,6 +7173,7 @@ impl CarlaBackend {
         status: Option<&traffic_simulator_msgs::ActionStatus>,
         origin_offset: OriginOffset,
         view: &mut Option<TrackedView>,
+        batch: &mut Actuation,
     ) -> Result<bool> {
         if view.is_none() {
             let ids: Vec<u32> = self.tracked_npcs.keys().copied().collect();
@@ -7314,23 +7344,20 @@ impl CarlaBackend {
                      kinematic for the rest of the episode (physics off, SSv2's pose every \
                      frame)"
                 );
-                actor
-                    .set_simulate_physics(false)
-                    .wrap_err("set_simulate_physics(false) (fallback)")?;
-                // As the kinematic path places it from now on (update_entity_status).
+                // As the kinematic path places it from now on (update_entity_status): physics
+                // off, then the pose, in the request's batch (issue 127).
                 let mut place = target_tf;
                 if let Some(z) = self.walker_teleport_z(actor_id, &place.location) {
                     place.location.z = z;
                 }
-                actor
-                    .set_transform(&place)
-                    .wrap_err("set_transform (fallback)")?;
+                batch.extend(name, actuation::fallback(actor_id, place));
                 self.tracked_npcs.remove(&actor_id);
                 self.kinematic_fallback.insert(actor_id);
                 self.collision_monitor.record_tracking_fallback(name);
                 return Ok(true);
             }
         };
+        let mut snap_pose: Option<Transform> = None;
         let (vx, vy, yaw_rate_deg, steer) = match command {
             npc_tracking::Command::Track {
                 vx,
@@ -7397,9 +7424,8 @@ impl CarlaBackend {
                      {:.2} m/s turning {yaw_rate_deg:.1} deg/s",
                     vx.hypot(vy)
                 );
-                actor
-                    .set_transform(&snap_to)
-                    .wrap_err("set_transform (snap)")?;
+                // sent first, before the velocities, in the request's batch (issue 127)
+                snap_pose = Some(snap_to);
                 (vx, vy, yaw_rate_deg, None)
             }
         };
@@ -7420,7 +7446,10 @@ impl CarlaBackend {
             control.direction.z = 0.0;
             control.speed = speed as f32;
             control.jump = false;
-            walker.apply_control(&control).wrap_err("walker control")?;
+            batch.extend(
+                name,
+                actuation::tracked_walker(actor_id, snap_pose, control),
+            );
         } else {
             // The logic start's snap from rest pays its wheels' share (scensim issue 246).
             let (vx, vy) = if snapped && start == Some(npc_tracking::Start::Snap) {
@@ -7430,46 +7459,38 @@ impl CarlaBackend {
             };
             // Gravity and the suspension keep z; only the plane is commanded. A snap sets the
             // whole velocity to the command's: no vertical speed carried into the new pose.
-            actor
-                .set_target_velocity(&carla::geom::Vector3D {
-                    x: vx as f32,
-                    y: vy as f32,
-                    z: if snapped { 0.0 } else { body_v.z },
-                })
-                .wrap_err("set_target_velocity")?;
-            actor
-                .set_target_angular_velocity(&carla::geom::Vector3D {
-                    x: 0.0,
-                    y: 0.0,
-                    z: yaw_rate_deg as f32,
-                })
-                .wrap_err("set_target_angular_velocity")?;
-            if let (Some(steer), carla::client::ActorKind::Vehicle(vehicle)) =
-                (steer, actor.clone().into_kinds())
-            {
-                let control = carla::rpc::VehicleControl {
-                    throttle: 0.0,
-                    steer: steer as f32,
-                    brake: 0.0,
-                    hand_brake: false,
-                    reverse: false,
-                    manual_gear_shift: false,
-                    gear: 0,
-                };
-                vehicle.apply_control(&control).wrap_err("steer")?;
-            }
+            let steer = steer.map(|steer| carla::rpc::VehicleControl {
+                throttle: 0.0,
+                steer: steer as f32,
+                brake: 0.0,
+                hand_brake: false,
+                reverse: false,
+                manual_gear_shift: false,
+                gear: 0,
+            });
+            // a walker's control is a walker's; a steer only for a vehicle (as apply_control)
+            let steer = steer.filter(|_| {
+                matches!(
+                    actor.clone().into_kinds(),
+                    carla::client::ActorKind::Vehicle(_)
+                )
+            });
+            batch.extend(
+                name,
+                actuation::tracked_vehicle(
+                    actor_id,
+                    snap_pose,
+                    carla::geom::Vector3D {
+                        x: vx as f32,
+                        y: vy as f32,
+                        z: if snapped { 0.0 } else { body_v.z },
+                    },
+                    yaw_rate_deg as f32,
+                    steer,
+                ),
+            );
         }
         Ok(true)
-    }
-
-    fn set_actor_transform(&self, actor_id: u32, transform: &Transform) -> Result<()> {
-        let actors = self.world.actors().wrap_err("get actors")?;
-        let actor = actors
-            .find(actor_id)
-            .wrap_err("find actor")?
-            .ok_or_else(|| eyre::eyre!("actor {actor_id} not found"))?;
-        actor.set_transform(transform).wrap_err("set_transform")?;
-        Ok(())
     }
 }
 
@@ -8014,12 +8035,18 @@ mod tests {
             ".apply_control(",
             ".set_transform(",
         ] {
-            assert!(!body.contains(call), "track_npc sends {call} fire-and-forget");
+            assert!(
+                !body.contains(call),
+                "track_npc sends {call} fire-and-forget"
+            );
         }
         let src = include_str!("backend.rs");
         let code = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
         for call in [".set_target_velocity(", ".set_target_angular_velocity("] {
-            assert!(!code.contains(call), "an actor's {call} is sent fire-and-forget");
+            assert!(
+                !code.contains(call),
+                "an actor's {call} is sent fire-and-forget"
+            );
         }
         assert_eq!(
             code.matches(".set_transform(").count(),

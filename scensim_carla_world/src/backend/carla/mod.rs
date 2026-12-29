@@ -5,6 +5,7 @@
 //! for acb, the collision sensors, and the gap trace's CARLA half from its snapshots. The rest of scensim
 //! sees it through [`crate::backend::SimBackend`].
 
+mod actuation;
 mod backend;
 pub mod collision_monitor;
 pub mod doors;
