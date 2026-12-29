@@ -2722,7 +2722,8 @@ impl CarlaBackend {
             tracing::warn!(
                 "Stopping without the undo: {why}; skipped: {}. CARLA keeps what they would \
                  have undone; the next server's orphan reaper destroys the actors",
-                STEPS[1..STEPS.len() - 1].join(", ")
+                // the undo's steps after the probe, without "process exit"
+                STEPS[2..STEPS.len() - 1].join(", ")
             );
             self.carla_unreachable = true;
             self.abandon_after_hang();
