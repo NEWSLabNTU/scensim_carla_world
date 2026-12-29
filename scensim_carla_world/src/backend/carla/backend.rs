@@ -7998,6 +7998,40 @@ mod tests {
         &rest[..end]
     }
 
+    /// scensim #33: a tracked body braking 0.2 m/s a frame read SSv2's speed of the frame before
+    /// in 2 of 120 conformance runs (TRACKS_TARGETS, CARLA 0.9.16). `track_npc` sends the target
+    /// velocity, the yaw rate and the control fire-and-forget (LibCarla `AsyncCall`), and CARLA's
+    /// RPC server dispatches each request of a connection on its worker pool, so one can reach
+    /// the game thread after the next `tick_cue`: that frame runs on the old command. A kinematic
+    /// pose (`set_transform`) races the same way (doc-127). Every NPC command of a request goes
+    /// in one synchronous batch before its answer, as #77's start speed and #203's lamps do.
+    #[test]
+    fn an_npc_is_actuated_in_a_synchronous_batch_not_fire_and_forget() {
+        let body = method_source("track_npc");
+        for call in [
+            ".set_target_velocity(",
+            ".set_target_angular_velocity(",
+            ".apply_control(",
+            ".set_transform(",
+        ] {
+            assert!(!body.contains(call), "track_npc sends {call} fire-and-forget");
+        }
+        let src = include_str!("backend.rs");
+        let code = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+        for call in [".set_target_velocity(", ".set_target_angular_velocity("] {
+            assert!(!code.contains(call), "an actor's {call} is sent fire-and-forget");
+        }
+        assert_eq!(
+            code.matches(".set_transform(").count(),
+            1,
+            "an actor is posed fire-and-forget outside set_spectator"
+        );
+        assert!(
+            method_source("set_spectator").contains(".set_transform("),
+            "the one set_transform left is not the spectator's"
+        );
+    }
+
     /// scensim #203: a lamp set Red read back Green once in 40 conformance runs (set, one
     /// frame of one CARLA tick, read). LibCarla's TrafficLight::set_state is fire-and-forget
     /// (`AsyncCall("set_traffic_light_state")`, the future discarded), and CARLA's RPC server
