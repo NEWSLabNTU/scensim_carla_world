@@ -110,6 +110,20 @@ ego, an agent's or the autopilot's) is parked at its spawn (full brake and hand 
 Measured with the conformance check: on Town01 the start frame reads 4.999 and 9.998 m/s,
 4.979 and 9.948 m/s 1 s later with no command.
 
+## Doors
+
+`DOORS` (scensim #387): `SetDoor` opens or closes one door of a car (FL, FR, RL, RR) or all of
+them, from the next tick. CARLA has no blueprint attribute for doors, and its `open_door` on a
+model without them does nothing and reports nothing, so the server keeps a measured list per
+CARLA version (`backend/carla/doors.rs`) and answers `DOOR_UNSUPPORTED_VEHICLE`, naming the
+blueprint, for any other car. CARLA 0.9.16 opens the doors of 12 of its 33 four-wheeled
+blueprints (not `vehicle.tesla.model3`); CARLA 1.0 opens 14 of 18, `vehicle.tesla.model3`
+among them.
+
+An open door is a collision body and lidar sees it, but the car's bounding box does not grow.
+So a car's collision sensor reports hitting it, while anything that works from bounding boxes
+(SSv2's collision condition among them) does not see it.
+
 ## Another machine
 
 The world REP binds `127.0.0.1` by default. `world_bind:=<host>` (or `WORLD_BIND`; scensim's

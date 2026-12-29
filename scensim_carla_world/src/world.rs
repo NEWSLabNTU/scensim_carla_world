@@ -376,6 +376,8 @@ impl World for CarlaWorld {
             C::ReadbackAfterStep,
             // scensim issue 204: a car or a COMMANDED body starts at its scenario's speed
             C::InitialSpeed,
+            // scensim #387: open and close a car's doors (the measured blueprints only)
+            C::Doors,
             // not SURFACE_MAP_APPLIED (scensim #30): CARLA has no named surface maps
         ];
         // COMMANDED bodies (092 K12): their commands arrive at the tick gate, so only with one.
@@ -913,6 +915,25 @@ impl World for CarlaWorld {
         let backend = self.backend()?;
         let result = backend.set_initial_speed(&name, speed);
         result.map_err(|e| refusal(e, backend))
+    }
+
+    fn set_door(
+        &mut self,
+        handle: u32,
+        door: wire::Door,
+        open: bool,
+    ) -> WorldResult<wire::DoorReply> {
+        let name = self.name(handle)?;
+        let backend = self.backend()?;
+        let result = backend.set_door(&name, door, open);
+        let (result, detail) = match result.map_err(|e| refusal(e, backend))? {
+            None => (wire::DoorResult::DoorApplied, String::new()),
+            Some(why) => (wire::DoorResult::DoorUnsupportedVehicle, why),
+        };
+        Ok(wire::DoorReply {
+            result: result as i32,
+            detail,
+        })
     }
 
     fn set_road_condition(&mut self, req: &wire::RoadCondition) -> WorldResult<()> {
