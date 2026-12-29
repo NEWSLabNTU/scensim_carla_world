@@ -14,8 +14,8 @@
 //! no further word to CARLA (roadmap 034; CLAUDE.md "A CARLA client must not outlive its
 //! server"). It ends with its parent, too (`PR_SET_PDEATHSIG`). A stop undoes what it did to
 //! CARLA only when CARLA answers a version probe, and the process ends within
-//! `stop_guard::UNDO_DEADLINE` (10 s), or at once on a second signal, whatever the undo is
-//! doing (issue #330).
+//! `stop_guard::STOP_DEADLINE` (10 s) of the first signal, or at once on a second signal,
+//! whatever call it is in (issue #330).
 //!
 //! The map's traffic light table (what acb_bridge publishes signals from) is written at an
 //! Initialize that finds it missing or stale: into `<state_dir>/<map>/` with `state_dir`
@@ -47,7 +47,7 @@ pub(crate) use scensim_core::{
 use std::io::Write;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use color_eyre::eyre::{self, Result};
@@ -126,18 +126,30 @@ fn main() -> Result<()> {
     };
 
     let shutdown = Arc::new(AtomicBool::new(false));
-    // Every signal is counted: one received during the undo ends the process at once
-    // (the stop guard, issue #330).
-    let signals = Arc::new(AtomicUsize::new(0));
     {
         let shutdown = shutdown.clone();
-        let signals = signals.clone();
         ctrlc::set_handler(move || {
             tracing::info!("signal received, stopping");
-            signals.fetch_add(1, Ordering::SeqCst);
+            stop_guard::STOP.signal();
             shutdown.store(true, Ordering::SeqCst);
         })?;
     }
+    // The stop guard (issue #330), armed now: the serve loop sees a signal only between
+    // calls, and a CARLA call can wait out its 30 s time-out or for good. The stop's deadline
+    // runs from its first signal, whatever call is in progress, and a second signal ends the
+    // process at once.
+    stop_guard::arm_at_start(
+        stop_guard::STOP_DEADLINE,
+        &stop_guard::STOP,
+        &stop_guard::PROGRESS,
+        |fired| {
+            tracing::error!(
+                "{}; exiting with status {STOPPED_WITHOUT_UNDO_EXIT}",
+                fired.message()
+            );
+            exit_now(STOPPED_WITHOUT_UNDO_EXIT)
+        },
+    );
 
     // One ticking client per CARLA server, held by the kernel for this process's life.
     let _lock = match carla_lock(&config.carla.host, config.carla.port) {
@@ -237,20 +249,9 @@ fn main() -> Result<()> {
     match end {
         End::Stopped => {
             tracing::info!("Stopping: undoing what this server did to CARLA");
-            // The undo talks to CARLA, which may be gone or stuck: this process ends within
-            // the deadline, or at the next signal, whatever the undo is doing (issue #330).
-            stop_guard::arm(
-                stop_guard::UNDO_DEADLINE,
-                signals.clone(),
-                &stop_guard::PROGRESS,
-                |fired| {
-                    tracing::error!(
-                        "{}; exiting with status {STOPPED_WITHOUT_UNDO_EXIT}",
-                        fired.message()
-                    );
-                    exit_now(STOPPED_WITHOUT_UNDO_EXIT)
-                },
-            );
+            // The undo talks to CARLA, which may be gone or stuck. A stop asked over the
+            // protocol has had no signal: its deadline starts here (issue #330).
+            stop_guard::STOP.begin();
             shell.world.shutdown();
             stop_guard::PROGRESS.enter("process exit");
             drop(socket);
