@@ -8019,6 +8019,78 @@ mod tests {
         &rest[..end]
     }
 
+    /// Every Rust source file of this server, with its top-level test module and its comment
+    /// lines left out: what runs (scensim #398).
+    fn server_code() -> Vec<(String, String)> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).expect("read the source directory") {
+                let p = e.expect("a source directory entry").path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut paths = Vec::new();
+        walk(&root, &mut paths);
+        assert!(paths.len() > 20, "found only {} source files", paths.len());
+        paths
+            .into_iter()
+            .map(|p| {
+                let src = std::fs::read_to_string(&p).expect("read a source file");
+                let end = src.find("\n#[cfg(test)]\nmod tests").unwrap_or(src.len());
+                let code = src[..end]
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with("//"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let name = p.strip_prefix(&root).unwrap_or(&p).display().to_string();
+                (name, code)
+            })
+            .collect()
+    }
+
+    /// The source files that call `call` outside their tests.
+    fn files_calling(call: &str) -> Vec<String> {
+        server_code()
+            .into_iter()
+            .filter(|(_, code)| code.contains(call))
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    /// How many times `call` is made outside the tests, in every source file.
+    fn calls_in_all_files(call: &str) -> usize {
+        server_code()
+            .iter()
+            .map(|(_, code)| code.matches(call).count())
+            .sum()
+    }
+
+    /// scensim #398: a SetEnvironment's fog read back the old 1000 m after the next step in 1
+    /// of 300 conformance runs. LibCarla 0.9.16's set_weather is fire-and-forget
+    /// (`AsyncCall("set_weather_parameters")`) and CARLA's RPC server runs each request of a
+    /// connection on any worker of its pool, so a weather write can reach the game thread after
+    /// the next `tick_cue` or after the next weather write. Every weather write goes through
+    /// `put_weather`, which reads the weather back until CARLA holds it. (CARLA's call takes
+    /// `&WeatherParameters`; the backend's own `set_weather` service takes a request.)
+    #[test]
+    fn a_weather_write_waits_for_its_read_back() {
+        let found = files_calling(".set_weather(&");
+        assert_eq!(
+            calls_in_all_files(".set_weather(&"),
+            1,
+            "a weather write outside put_weather, in {found:?}"
+        );
+        let body = method_source("put_weather");
+        assert!(
+            body.contains(".set_weather(&") && body.contains("wait_for_weather"),
+            "put_weather does not write and then wait for the read-back"
+        );
+    }
+
     /// scensim #33: a tracked body braking 0.2 m/s a frame read SSv2's speed of the frame before
     /// in 2 of 120 conformance runs (TRACKS_TARGETS, CARLA 0.9.16). `track_npc` sends the target
     /// velocity, the yaw rate and the control fire-and-forget (LibCarla `AsyncCall`), and CARLA's
@@ -8040,16 +8112,21 @@ mod tests {
                 "track_npc sends {call} fire-and-forget"
             );
         }
-        let src = include_str!("backend.rs");
-        let code = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
-        for call in [".set_target_velocity(", ".set_target_angular_velocity("] {
+        // scensim #398: every source file of the server, not backend.rs alone (Motion::restore
+        // in vehicle_physics.rs and the park controls once escaped this check)
+        for call in [
+            ".set_target_velocity(",
+            ".set_target_angular_velocity(",
+            ".apply_control(",
+        ] {
+            let found = files_calling(call);
             assert!(
-                !code.contains(call),
-                "an actor's {call} is sent fire-and-forget"
+                found.is_empty(),
+                "{call} is sent fire-and-forget in {found:?}"
             );
         }
         assert_eq!(
-            code.matches(".set_transform(").count(),
+            calls_in_all_files(".set_transform("),
             1,
             "an actor is posed fire-and-forget outside set_spectator"
         );
@@ -8077,11 +8154,10 @@ mod tests {
             body.contains("apply_batch_sync"),
             "set_signal_state sends no synchronous batch"
         );
-        let src = include_str!("backend.rs");
-        let code = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+        let found = files_calling(".set_state(");
         assert!(
-            !code.contains(".set_state("),
-            "a lamp is written fire-and-forget outside set_signal_state"
+            found.is_empty(),
+            "a lamp is written fire-and-forget outside set_signal_state, in {found:?}"
         );
     }
 
