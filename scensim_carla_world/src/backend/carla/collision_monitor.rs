@@ -80,6 +80,13 @@ pub const WARN_INTERVAL_S: f64 = 1.0;
 /// one tick per frame (the stream lags by frames, not minutes), about 100 KB.
 const TICK_MAP_LEN: usize = 4096;
 
+/// The simulation time of a collision CARLA stamped `timestamp` seconds into its episode:
+/// `nanos(elapsed) + BASE_NS` in seconds, the clock of every StepReply and of every other
+/// file a run writes (docs/design/time-and-ticking.md; scensim #404).
+pub(crate) fn contact_time(timestamp: f64) -> f64 {
+    timestamp
+}
+
 /// The SSv2 frame of an event at `carla_frame`: that of the tick that returned it, or, for a
 /// CARLA frame between two noted ticks, of the later one. `stamped` (the callback's counter)
 /// when it lies outside every noted tick.
@@ -897,6 +904,26 @@ mod tests {
             subject: Some(npc.into()),
             ..hit(frame, 0.05 * frame as f64, other, impulse)
         }
+    }
+
+    /// scensim #404: a contact's time was CARLA's elapsed seconds, 1000 s behind the
+    /// StepReply's `sim_time` and scensim_door.jsonl for the same moment.
+    #[test]
+    fn a_contact_is_timed_on_the_step_clock() {
+        for elapsed in [0.0, 0.05, 88.70, 3600.0 + 1.0 / 3.0] {
+            let step = crate::sim_time::sim_ns(elapsed) as f64 / 1e9;
+            assert_eq!(contact_time(elapsed), step, "elapsed {elapsed} s");
+        }
+        assert!((contact_time(88.70) - 1088.70).abs() < 1e-9);
+    }
+
+    /// The sensor's timestamp reaches a RawCollision only through `contact_time`.
+    #[test]
+    fn the_collision_sensor_stamps_through_contact_time() {
+        let src = include_str!("collision_monitor.rs");
+        let code = &src[..src.find("\n#[cfg(test)]\nmod tests").expect("the tests module")];
+        assert_eq!(code.matches("data.timestamp()").count(), 1);
+        assert!(code.contains("contact_time(data.timestamp())"));
     }
 
     #[test]
