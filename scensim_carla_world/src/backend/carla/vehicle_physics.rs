@@ -24,7 +24,7 @@
 //! decoy whose apply is read back before it is destroyed: 8 runs of 8 kept the car's tires
 //! through a spawn, its speed continuous.
 
-use carla::client::{ActorBase, Vehicle, World};
+use carla::client::{ActorBase, Client, Vehicle, World};
 use carla::geom::Vector3D;
 #[cfg(not(feature = "carla-10"))]
 use carla::geom::{Location, Rotation, Transform, Vector2D};
@@ -127,7 +127,12 @@ pub fn read_back(control: &VehiclePhysicsControl) -> ReadBack {
 #[cfg(not(feature = "carla-10"))]
 /// Put the file's physics on `vehicle` ([`apply_kept`]). CARLA applies it at the next tick:
 /// [`check`] after. The decoy's id, if one spawned.
-pub fn apply(world: &mut World, vehicle: &Vehicle, p: &CarlaPhysics) -> eyre::Result<Option<u32>> {
+pub fn apply(
+    world: &mut World,
+    client: &mut Client,
+    vehicle: &Vehicle,
+    p: &CarlaPhysics,
+) -> eyre::Result<Option<u32>> {
     let mut control = vehicle
         .physics_control()
         .map_err(|e| eyre::eyre!("read its physics: {e}"))?;
@@ -139,7 +144,7 @@ pub fn apply(world: &mut World, vehicle: &Vehicle, p: &CarlaPhysics) -> eyre::Re
         );
     }
     set(&mut control, p);
-    apply_kept(world, vehicle, &control)
+    apply_kept(world, client, vehicle, &control)
 }
 
 #[cfg(not(feature = "carla-10"))]
@@ -181,13 +186,30 @@ impl Motion {
         n(&self.velocity) > 1e-3 || n(&self.angular_velocity) > 1e-3
     }
 
-    pub fn restore(&self, vehicle: &Vehicle) -> eyre::Result<()> {
-        vehicle
-            .set_target_velocity(&self.velocity)
-            .map_err(|e| eyre::eyre!("set its velocity back: {e}"))?;
-        vehicle
-            .set_target_angular_velocity(&self.angular_velocity)
-            .map_err(|e| eyre::eyre!("set its angular velocity back: {e}"))
+    /// Set the motion back on `vehicle`, in one synchronous batch (scensim #398): LibCarla's
+    /// set_target_velocity and set_target_angular_velocity are fire-and-forget, so the car
+    /// could run the next tick at the rest the apply left it in.
+    pub fn restore(&self, client: &mut Client, vehicle: &Vehicle) -> eyre::Result<()> {
+        let id = vehicle.id();
+        let replies = client
+            .apply_batch_sync(
+                vec![
+                    carla::rpc::Command::ApplyTargetVelocity {
+                        actor_id: id,
+                        velocity: self.velocity,
+                    },
+                    carla::rpc::Command::ApplyTargetAngularVelocity {
+                        actor_id: id,
+                        angular_velocity: self.angular_velocity,
+                    },
+                ],
+                false,
+            )
+            .map_err(|e| eyre::eyre!("set its motion back: {e}"))?;
+        if let Some(e) = replies.iter().find_map(|r| r.error()) {
+            eyre::bail!("set its motion back: {e}");
+        }
+        Ok(())
     }
 }
 
@@ -234,6 +256,7 @@ fn tires_are(control: &VehiclePhysicsControl, want: &[f32]) -> bool {
 /// spawn of the blueprint resets this car: the backend's keep re-applies.
 pub fn apply_kept(
     world: &mut World,
+    client: &mut Client,
     vehicle: &Vehicle,
     control: &VehiclePhysicsControl,
 ) -> eyre::Result<Option<u32>> {
@@ -296,7 +319,7 @@ pub fn apply_kept(
         id
     });
     if let Some(m) = motion.filter(Motion::moving) {
-        m.restore(vehicle)?;
+        m.restore(client, vehicle)?;
     }
     Ok(decoy_id)
 }
@@ -339,6 +362,7 @@ pub fn off_road(
 /// kept). The decoy's id, if one spawned.
 pub fn reapply(
     world: &mut World,
+    client: &mut Client,
     vehicle: &Vehicle,
     p: &CarlaPhysics,
     road_factor: f64,
@@ -347,7 +371,7 @@ pub fn reapply(
         .physics_control()
         .map_err(|e| eyre::eyre!("read its physics: {e}"))?;
     set_on_road(&mut control, p, road_factor);
-    apply_kept(world, vehicle, &control)
+    apply_kept(world, client, vehicle, &control)
 }
 
 /// When an actor has appeared in the world, from the highest actor id seen (CARLA's ids
@@ -541,8 +565,13 @@ pub fn read_back(control: &VehiclePhysicsControl) -> ChaosReadBack {
 /// Put the file's physics on `vehicle` ([`apply_kept`]). CARLA applies it at the next tick:
 /// [`check`] after. No decoy on 1.0: always `None`.
 #[cfg(feature = "carla-10")]
-pub fn apply(world: &mut World, vehicle: &Vehicle, p: &ChaosPhysics) -> eyre::Result<Option<u32>> {
-    reapply(world, vehicle, p, 1.0)
+pub fn apply(
+    world: &mut World,
+    client: &mut Client,
+    vehicle: &Vehicle,
+    p: &ChaosPhysics,
+) -> eyre::Result<Option<u32>> {
+    reapply(world, client, vehicle, p, 1.0)
 }
 
 /// Apply `control` to `vehicle` and set its motion back (a 1.0 apply stops a moving car).
@@ -550,6 +579,7 @@ pub fn apply(world: &mut World, vehicle: &Vehicle, p: &ChaosPhysics) -> eyre::Re
 #[cfg(feature = "carla-10")]
 pub fn apply_kept(
     _world: &mut World,
+    client: &mut Client,
     vehicle: &Vehicle,
     control: &VehiclePhysicsControl,
 ) -> eyre::Result<Option<u32>> {
@@ -560,7 +590,7 @@ pub fn apply_kept(
         .apply_physics_control(control)
         .map_err(|e| eyre::eyre!("apply the physics: {e}"))?;
     if let Some(m) = motion.filter(Motion::moving) {
-        m.restore(vehicle)?;
+        m.restore(client, vehicle)?;
     }
     Ok(None)
 }
@@ -582,6 +612,7 @@ pub fn off_road(
 #[cfg(feature = "carla-10")]
 pub fn reapply(
     world: &mut World,
+    client: &mut Client,
     vehicle: &Vehicle,
     p: &ChaosPhysics,
     road_factor: f64,
@@ -597,7 +628,7 @@ pub fn reapply(
         );
     }
     set_on_road(&mut control, p, road_factor)?;
-    apply_kept(world, vehicle, &control)
+    apply_kept(world, client, vehicle, &control)
 }
 
 /// After a tick: the physics `vehicle` runs is the file's. An error names what is not.

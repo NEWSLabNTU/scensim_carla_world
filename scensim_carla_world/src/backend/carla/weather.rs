@@ -342,8 +342,11 @@ pub const WAIT_READS: u32 = 250;
 /// The first field, in [`FIELD_NAMES`] order, where `got` is not `want` within
 /// [`READBACK_TOLERANCE`]: its name, the value written and the value read.
 pub fn first_difference(want: &Weather, got: &Weather) -> Option<(&'static str, f32, f32)> {
-    let _ = (want, got);
-    None
+    FIELD_NAMES
+        .iter()
+        .zip(want.fields().into_iter().zip(got.fields()))
+        .find(|(_, (w, g))| (g - w).abs() > READBACK_TOLERANCE * w.abs().max(1.0))
+        .map(|(name, (w, g))| (*name, w, g))
 }
 
 /// scensim #398: wait until CARLA holds `want`. A weather write is fire-and-forget in LibCarla
@@ -359,8 +362,24 @@ pub fn wait_for_weather(
     reads: u32,
     every: std::time::Duration,
 ) -> Result<u32, String> {
-    let _ = (&mut read, want, reads, every);
-    Ok(0)
+    let started = std::time::Instant::now();
+    let mut last = String::from("nothing read");
+    for n in 1..=reads {
+        match read() {
+            Ok(got) => match first_difference(want, &got) {
+                None => return Ok(n),
+                Some((name, w, g)) => last = format!("{name} wrote {w} read {g}"),
+            },
+            Err(e) => last = format!("the read failed: {e}"),
+        }
+        if n < reads {
+            std::thread::sleep(every);
+        }
+    }
+    Err(format!(
+        "CARLA did not hold the weather written after {reads} reads in {:.0} ms: {last}",
+        started.elapsed().as_secs_f64() * 1e3
+    ))
 }
 
 #[cfg(test)]
