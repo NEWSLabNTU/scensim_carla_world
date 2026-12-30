@@ -120,9 +120,17 @@ blueprint, for any other car. CARLA 0.9.16 opens the doors of 12 of its 33 four-
 blueprints (not `vehicle.tesla.model3`); CARLA 1.0 opens 14 of 18, `vehicle.tesla.model3`
 among them.
 
-An open door is a collision body and lidar sees it, but the car's bounding box does not grow.
-So a car's collision sensor reports hitting it, while anything that works from bounding boxes
-(SSv2's collision condition among them) does not see it.
+An open door is a collision body and lidar sees it, but the car's bounding box does not grow,
+so anything that works from bounding boxes (SSv2's collision condition among them) does not
+see it.
+
+On CARLA 1.0 the car's own collision sensor does not see a strike on its open door either
+(scensim #403). `OpenDoorPhys` detaches the door into a body of its own, and that body's hits
+are not reported to the car. The struck NPC's sensor does see it: the strike shows in the
+contact report's `npc_contacts`, with `name` the car, and not in `contacts`. Only tracked NPC
+vehicles carry a sensor (`npc_contact_sensors`, on by default), so a pedestrian, an untracked
+NPC or a prop struck by an open door is reported by neither. CARLA 0.9.16 has not been
+measured.
 
 ## Another machine
 
