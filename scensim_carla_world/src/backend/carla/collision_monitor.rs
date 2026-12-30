@@ -84,7 +84,7 @@ const TICK_MAP_LEN: usize = 4096;
 /// `nanos(elapsed) + BASE_NS` in seconds, the clock of every StepReply and of every other
 /// file a run writes (docs/design/time-and-ticking.md; scensim #404).
 pub(crate) fn contact_time(timestamp: f64) -> f64 {
-    timestamp
+    crate::sim_time::sim_ns(timestamp) as f64 / 1e9
 }
 
 /// The SSv2 frame of an event at `carla_frame`: that of the tick that returned it, or, for a
@@ -688,7 +688,7 @@ impl CollisionMonitor {
         let queue = self.queue.clone();
         let listened = sensor.listen(move |data| {
             let carla_frame = data.frame() as u64;
-            let sim_time = data.timestamp();
+            let sim_time = contact_time(data.timestamp());
             let Ok(event) = CollisionEvent::try_from(data) else {
                 return;
             };
@@ -921,7 +921,9 @@ mod tests {
     #[test]
     fn the_collision_sensor_stamps_through_contact_time() {
         let src = include_str!("collision_monitor.rs");
-        let code = &src[..src.find("\n#[cfg(test)]\nmod tests").expect("the tests module")];
+        let code = &src[..src
+            .find("\n#[cfg(test)]\nmod tests")
+            .expect("the tests module")];
         assert_eq!(code.matches("data.timestamp()").count(), 1);
         assert!(code.contains("contact_time(data.timestamp())"));
     }
