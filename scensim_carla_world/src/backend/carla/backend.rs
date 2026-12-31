@@ -1702,10 +1702,41 @@ impl CarlaBackend {
         let Some((label, w)) = self.requested_weather.clone() else {
             return;
         };
-        match self.world.set_weather(&super::weather::to_carla(w)) {
+        match self.put_weather(w) {
             Ok(()) => tracing::info!("Weather {label} applied ({why})"),
-            Err(e) => tracing::warn!("Could not apply weather {label} ({why}): {e}"),
+            Err(e) => tracing::warn!("Could not apply weather {label} ({why}): {e:#}"),
         }
+    }
+
+    /// Write `w` to CARLA and wait until CARLA holds it (scensim #398): LibCarla 0.9.16's
+    /// set_weather is fire-and-forget, and CARLA's RPC server can run it after a later request
+    /// of the same connection (the next `tick_cue`, the next weather write). Reads the weather
+    /// back every 2 ms for up to 0.5 s and compares all fourteen fields (`weather::FIELD_NAMES`)
+    /// within `weather::READBACK_TOLERANCE`. In synchronous mode the game thread serves the
+    /// read without a tick (`FCarlaEngine::OnPreTick` runs RPCs until the tick cue). A
+    /// timeout is an error, logged here and returned to the request.
+    fn put_weather(&mut self, w: Weather) -> Result<()> {
+        self.world
+            .set_weather(&super::weather::to_carla(w))
+            .map_err(|e| eyre::eyre!("set the weather: {e}"))?;
+        let world = &self.world;
+        let read = || {
+            world
+                .weather()
+                .map(|now| super::weather::from_carla(&now))
+                .map_err(|e| format!("get weather: {e}"))
+        };
+        super::weather::wait_for_weather(
+            read,
+            &w,
+            super::weather::WAIT_READS,
+            super::weather::WAIT_EVERY,
+        )
+        .map(|_| ())
+        .map_err(|why| {
+            tracing::error!("Weather read-back timeout (scensim #398): {why}");
+            eyre::eyre!("weather read-back timeout (scensim #398): {why}")
+        })
     }
 
     /// CARLA's current weather.
@@ -1735,9 +1766,9 @@ impl CarlaBackend {
         self.requested_weather = Some((label.clone(), w));
         // The user's weather replaces the scenario's too.
         self.weather_before_scenario = None;
-        if let Err(e) = self.world.set_weather(&super::weather::to_carla(w)) {
+        if let Err(e) = self.put_weather(w) {
             return WeatherReply::failed(
-                format!("set weather {label}: {e}; kept, and applied on the next connect"),
+                format!("set weather {label}: {e:#}; kept, and applied on the next connect"),
                 None,
             );
         }
@@ -1911,9 +1942,7 @@ impl CarlaBackend {
             || self.scenario_clock.is_some();
         if !set {
             if let Some(w) = self.weather_before_scenario.take() {
-                self.world
-                    .set_weather(&super::weather::to_carla(w))
-                    .map_err(|e| eyre::eyre!("put the weather back: {e}"))?;
+                self.put_weather(w).wrap_err("put the weather back")?;
             }
             return Ok(());
         }
@@ -1935,9 +1964,7 @@ impl CarlaBackend {
             scenario_weather::carla_sun(azimuth, elevation)
         });
         let w = self.sky.apply(w, sun);
-        self.world
-            .set_weather(&super::weather::to_carla(w))
-            .map_err(|e| eyre::eyre!("set the scenario's weather: {e}"))
+        self.put_weather(w).wrap_err("set the scenario's weather")
     }
 
     /// Each frame, with SSv2's clock (s): an animated time of day moves the sun once a
@@ -1995,7 +2022,9 @@ impl CarlaBackend {
         let carla::client::ActorKind::Vehicle(vehicle) = actor.clone().into_kinds() else {
             return Ok(None);
         };
-        super::vehicle_physics::apply(&mut self.world, &vehicle, &physics)?;
+        let client = std::sync::Arc::get_mut(&mut self.client)
+            .ok_or_else(|| eyre::eyre!("the CARLA client is held by a call that never returned"))?;
+        super::vehicle_physics::apply(&mut self.world, client, &vehicle, &physics)?;
         Ok(Some(physics))
     }
 
@@ -2041,7 +2070,21 @@ impl CarlaBackend {
                 if off.is_empty() {
                     continue;
                 }
-                match super::vehicle_physics::reapply(&mut self.world, &vehicle, &physics, factor) {
+                let Some(client) = std::sync::Arc::get_mut(&mut self.client) else {
+                    tracing::warn!(
+                        "'{name}' lost its vehicle spec's physics when {cause} spawned ({}): \
+                         not re-applied, the CARLA client is held by a call that never returned",
+                        off.join("; ")
+                    );
+                    continue;
+                };
+                match super::vehicle_physics::reapply(
+                    &mut self.world,
+                    client,
+                    &vehicle,
+                    &physics,
+                    factor,
+                ) {
                     Ok(_) => tracing::warn!(
                         "'{name}' lost its vehicle spec's physics when {cause} spawned ({}): \
                          re-applied, its velocity kept (its wheels and engine restart at 0 rpm)",
@@ -2120,7 +2163,9 @@ impl CarlaBackend {
             return Ok(());
         };
         super::vehicle_physics::set_tire_frictions(&mut control, &want)?;
-        super::vehicle_physics::apply_kept(&mut self.world, &vehicle, &control)
+        let client = std::sync::Arc::get_mut(&mut self.client)
+            .ok_or_else(|| eyre::eyre!("the CARLA client is held by a call that never returned"))?;
+        super::vehicle_physics::apply_kept(&mut self.world, client, &vehicle, &control)
             .wrap_err("apply its physics")?;
         Ok(())
     }
@@ -4879,7 +4924,10 @@ impl CarlaBackend {
             // deceleration spike past SSv2's [-5, 3] m/s² sanity bounds, which is
             // scenario-fatal. Any later apply_control from the driver replaces this
             // whole control struct, hand_brake included.
-            if let carla::client::ActorKind::Vehicle(vehicle) = actor.clone().into_kinds() {
+            if matches!(
+                actor.clone().into_kinds(),
+                carla::client::ActorKind::Vehicle(_)
+            ) {
                 let park = carla::rpc::VehicleControl {
                     throttle: 0.0,
                     steer: 0.0,
@@ -4889,7 +4937,7 @@ impl CarlaBackend {
                     manual_gear_shift: false,
                     gear: 0,
                 };
-                if let Err(e) = vehicle.apply_control(&park) {
+                if let Err(e) = self.control_sync(actor_id, park) {
                     tracing::warn!(
                         "Could not park '{name}' (actor {actor_id}) after spawn: {e}. \
                          It may roll until its driver's first command."
@@ -5913,6 +5961,24 @@ impl CarlaBackend {
         Ok(())
     }
 
+    /// A vehicle's control in one synchronous batch (scensim #398): LibCarla's apply_control is
+    /// fire-and-forget, so the next tick could run on the control before it, and the step's
+    /// `applied_control` (issue 135) would show that one.
+    fn control_sync(&mut self, actor_id: u32, control: carla::rpc::VehicleControl) -> Result<()> {
+        let client = std::sync::Arc::get_mut(&mut self.client)
+            .ok_or_else(|| eyre::eyre!("the CARLA client is held by a call that never returned"))?;
+        let replies = client
+            .apply_batch_sync(
+                vec![carla::rpc::Command::ApplyVehicleControl { actor_id, control }],
+                false,
+            )
+            .map_err(|e| eyre::eyre!("apply its control: {e}"))?;
+        if let Some(e) = replies.first().and_then(|r| r.error()) {
+            eyre::bail!("apply its control: {e}");
+        }
+        Ok(())
+    }
+
     /// Stop a vehicle at its goal: Traffic Manager lets go (it would roam on past the end
     /// of its path), and the brakes hold it until a new goal.
     fn park_autopilot(&mut self, ap: &mut AutopilotVehicle) -> Result<()> {
@@ -5920,8 +5986,7 @@ impl CarlaBackend {
             tm.unregister_vehicles(std::slice::from_ref(&ap.vehicle))
                 .wrap_err("release from Traffic Manager")?;
         }
-        ap.vehicle
-            .apply_control(&PARKED_CONTROL)
+        self.control_sync(ap.vehicle.id(), PARKED_CONTROL)
             .wrap_err("brake")?;
         ap.parked = true;
         Ok(())
@@ -8019,6 +8084,78 @@ mod tests {
         &rest[..end]
     }
 
+    /// Every Rust source file of this server, with its top-level test module and its comment
+    /// lines left out: what runs (scensim #398).
+    fn server_code() -> Vec<(String, String)> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).expect("read the source directory") {
+                let p = e.expect("a source directory entry").path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut paths = Vec::new();
+        walk(&root, &mut paths);
+        assert!(paths.len() > 20, "found only {} source files", paths.len());
+        paths
+            .into_iter()
+            .map(|p| {
+                let src = std::fs::read_to_string(&p).expect("read a source file");
+                let end = src.find("\n#[cfg(test)]\nmod tests").unwrap_or(src.len());
+                let code = src[..end]
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with("//"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let name = p.strip_prefix(&root).unwrap_or(&p).display().to_string();
+                (name, code)
+            })
+            .collect()
+    }
+
+    /// The source files that call `call` outside their tests.
+    fn files_calling(call: &str) -> Vec<String> {
+        server_code()
+            .into_iter()
+            .filter(|(_, code)| code.contains(call))
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    /// How many times `call` is made outside the tests, in every source file.
+    fn calls_in_all_files(call: &str) -> usize {
+        server_code()
+            .iter()
+            .map(|(_, code)| code.matches(call).count())
+            .sum()
+    }
+
+    /// scensim #398: a SetEnvironment's fog read back the old 1000 m after the next step in 1
+    /// of 300 conformance runs. LibCarla 0.9.16's set_weather is fire-and-forget
+    /// (`AsyncCall("set_weather_parameters")`) and CARLA's RPC server runs each request of a
+    /// connection on any worker of its pool, so a weather write can reach the game thread after
+    /// the next `tick_cue` or after the next weather write. Every weather write goes through
+    /// `put_weather`, which reads the weather back until CARLA holds it. (CARLA's call takes
+    /// `&WeatherParameters`; the backend's own `set_weather` service takes a request.)
+    #[test]
+    fn a_weather_write_waits_for_its_read_back() {
+        let found = files_calling(".set_weather(&");
+        assert_eq!(
+            calls_in_all_files(".set_weather(&"),
+            1,
+            "a weather write outside put_weather, in {found:?}"
+        );
+        let body = method_source("put_weather");
+        assert!(
+            body.contains(".set_weather(&") && body.contains("wait_for_weather"),
+            "put_weather does not write and then wait for the read-back"
+        );
+    }
+
     /// scensim #33: a tracked body braking 0.2 m/s a frame read SSv2's speed of the frame before
     /// in 2 of 120 conformance runs (TRACKS_TARGETS, CARLA 0.9.16). `track_npc` sends the target
     /// velocity, the yaw rate and the control fire-and-forget (LibCarla `AsyncCall`), and CARLA's
@@ -8040,16 +8177,21 @@ mod tests {
                 "track_npc sends {call} fire-and-forget"
             );
         }
-        let src = include_str!("backend.rs");
-        let code = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
-        for call in [".set_target_velocity(", ".set_target_angular_velocity("] {
+        // scensim #398: every source file of the server, not backend.rs alone (Motion::restore
+        // in vehicle_physics.rs and the park controls once escaped this check)
+        for call in [
+            ".set_target_velocity(",
+            ".set_target_angular_velocity(",
+            ".apply_control(",
+        ] {
+            let found = files_calling(call);
             assert!(
-                !code.contains(call),
-                "an actor's {call} is sent fire-and-forget"
+                found.is_empty(),
+                "{call} is sent fire-and-forget in {found:?}"
             );
         }
         assert_eq!(
-            code.matches(".set_transform(").count(),
+            calls_in_all_files(".set_transform("),
             1,
             "an actor is posed fire-and-forget outside set_spectator"
         );
@@ -8077,11 +8219,10 @@ mod tests {
             body.contains("apply_batch_sync"),
             "set_signal_state sends no synchronous batch"
         );
-        let src = include_str!("backend.rs");
-        let code = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+        let found = files_calling(".set_state(");
         assert!(
-            !code.contains(".set_state("),
-            "a lamp is written fire-and-forget outside set_signal_state"
+            found.is_empty(),
+            "a lamp is written fire-and-forget outside set_signal_state, in {found:?}"
         );
     }
 

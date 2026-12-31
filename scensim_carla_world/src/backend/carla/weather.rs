@@ -328,10 +328,146 @@ pub fn generic(w: &Weather) -> Generic {
     }
 }
 
+/// scensim #398: how far a field CARLA reads back may be from what was written and still be
+/// the write, per field: `1e-3`, relative above 1 (`|got - want| <= 1e-3 * max(1, |want|)`).
+/// CARLA stores the struct as sent (`AWeather::SetWeather`) and the RPC carries f32, so a
+/// write reads back exactly; the tolerance only keeps a float round trip from failing it.
+pub const READBACK_TOLERANCE: f32 = 1e-3;
+
+/// How often [`wait_for_weather`] reads the weather back, and how many times before it gives
+/// up: every 2 ms for 0.5 s.
+pub const WAIT_EVERY: std::time::Duration = std::time::Duration::from_millis(2);
+pub const WAIT_READS: u32 = 250;
+
+/// The first field, in [`FIELD_NAMES`] order, where `got` is not `want` within
+/// [`READBACK_TOLERANCE`]: its name, the value written and the value read.
+pub fn first_difference(want: &Weather, got: &Weather) -> Option<(&'static str, f32, f32)> {
+    FIELD_NAMES
+        .iter()
+        .zip(want.fields().into_iter().zip(got.fields()))
+        .find(|(_, (w, g))| (g - w).abs() > READBACK_TOLERANCE * w.abs().max(1.0))
+        .map(|(name, (w, g))| (*name, w, g))
+}
+
+/// scensim #398: wait until CARLA holds `want`. A weather write is fire-and-forget in LibCarla
+/// 0.9.16 (`AsyncCall("set_weather_parameters")`) and CARLA's RPC server runs each request of a
+/// connection on any worker of its pool, so the write can reach the game thread after a later
+/// request: the next `tick_cue`, or the next weather write. `read` is a synchronous
+/// `get_weather_parameters`, which the game thread serves between ticks in synchronous mode
+/// too (CARLA 0.9.16 `FCarlaEngine::OnPreTick` runs `Server.RunSome` until a tick cue comes).
+/// Reads up to `reads` times, `every` apart; returns how many reads it took, or why not.
+pub fn wait_for_weather(
+    mut read: impl FnMut() -> Result<Weather, String>,
+    want: &Weather,
+    reads: u32,
+    every: std::time::Duration,
+) -> Result<u32, String> {
+    let started = std::time::Instant::now();
+    let mut last = String::from("nothing read");
+    for n in 1..=reads {
+        match read() {
+            Ok(got) => match first_difference(want, &got) {
+                None => return Ok(n),
+                Some((name, w, g)) => last = format!("{name} wrote {w} read {g}"),
+            },
+            Err(e) => last = format!("the read failed: {e}"),
+        }
+        if n < reads {
+            std::thread::sleep(every);
+        }
+    }
+    Err(format!(
+        "CARLA did not hold the weather written after {reads} reads in {:.0} ms: {last}",
+        started.elapsed().as_secs_f64() * 1e3
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use carla::rpc::weather as presets;
+
+    /// scensim #398: a field off by more than the tolerance is named, with both values; one
+    /// within it is the write.
+    #[test]
+    fn a_read_back_differs_by_its_first_field_off_tolerance() {
+        let want = Weather::from_fields([10.0; 14]);
+        let mut got = want;
+        got.fog_distance = 10.0 + 5e-3;
+        assert_eq!(first_difference(&want, &got), None);
+        got.fog_density = 0.0;
+        assert_eq!(
+            first_difference(&want, &got),
+            Some(("fog_density", 10.0, 0.0))
+        );
+        let big = Weather::from_fields([1000.0; 14]);
+        let mut near = big;
+        near.fog_distance = 1000.5;
+        assert_eq!(first_difference(&big, &near), None);
+        near.fog_distance = 1002.0;
+        assert_eq!(
+            first_difference(&big, &near),
+            Some(("fog_distance", 1000.0, 1002.0))
+        );
+    }
+
+    /// scensim #398: the wait reads until CARLA holds the write: two stale reads, then the
+    /// write, is three reads.
+    #[test]
+    fn the_weather_wait_reads_until_the_write_is_held() {
+        let old = Weather::from_fields([0.0; 14]);
+        let mut want = old;
+        want.fog_density = 50.0;
+        let mut seq = vec![old, old, want].into_iter();
+        let mut reads = 0;
+        let r = wait_for_weather(
+            || {
+                reads += 1;
+                seq.next().ok_or_else(|| "read past the end".to_string())
+            },
+            &want,
+            10,
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(r, Ok(3));
+        assert_eq!(reads, 3);
+    }
+
+    /// scensim #398: a write CARLA never holds is an error naming the field, both values and
+    /// the time waited, never a pass.
+    #[test]
+    fn the_weather_wait_times_out_naming_the_field() {
+        let old = Weather::from_fields([0.0; 14]);
+        let mut want = old;
+        want.fog_density = 50.0;
+        let mut reads = 0;
+        let r = wait_for_weather(
+            || {
+                reads += 1;
+                Ok(old)
+            },
+            &want,
+            5,
+            std::time::Duration::ZERO,
+        );
+        let e = r.expect_err("a write never held passed");
+        assert!(e.contains("fog_density"), "{e}");
+        assert!(e.contains("wrote 50") && e.contains("read 0"), "{e}");
+        assert_eq!(reads, 5);
+    }
+
+    /// scensim #398: a failed read is retried, and the last failure is in the error.
+    #[test]
+    fn the_weather_wait_reports_a_failing_read() {
+        let want = Weather::from_fields([1.0; 14]);
+        let r = wait_for_weather(
+            || Err("rpc timeout".to_string()),
+            &want,
+            3,
+            std::time::Duration::ZERO,
+        );
+        assert!(r.expect_err("no read passed").contains("rpc timeout"));
+    }
 
     #[test]
     fn presets_are_found_by_python_name_and_loosely() {
